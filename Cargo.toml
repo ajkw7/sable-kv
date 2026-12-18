@@ -1,0 +1,21 @@
+[workspace]
+members = [".", "sable-sql"]
+default-members = [".", "sable-sql"]
+
+[package]
+name = "sable-kv"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust, zero-dependency LSM-Tree key-value storage engine"
+license = "Apache-2.0"
+
+[lints.rust]
+warnings = "deny"
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"

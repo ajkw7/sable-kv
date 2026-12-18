@@ -1,0 +1,25 @@
+[package]
+name = "sable-sql"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust SQL query engine, MVCC transaction layer, secondary indexes, and PostgreSQL wire server on top of sable-kv"
+license = "Apache-2.0"
+
+[dependencies]
+sable-kv = { path = ".." }
+
+[[bin]]
+name = "sable-server"
+path = "src/bin/sable-server.rs"
+
+[lints.rust]
+warnings = "deny"
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+
