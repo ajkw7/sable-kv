@@ -1,2 +1,20 @@
+# Rust
 /target/
-Cargo.lock
+**/*.rs.bk
+*.pdb
+/dist/
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local environment / logs
+.env
+.env.local
+*.log
