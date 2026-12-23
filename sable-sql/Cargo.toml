@@ -7,10 +7,25 @@ license = "Apache-2.0"
 
 [dependencies]
 sable-kv = { path = ".." }
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
+base64 = "0.22"
+regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl"] }
+
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+stringprep = "0.1"
+subtle = "2"
+
+[dev-dependencies]
+postgres-protocol = "0.6"
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
 
 [[bin]]
 name = "sable-server"
 path = "src/bin/sable-server.rs"
+
+[[bin]]
+name = "sable-sql-bench"
+path = "src/bin/bench_sql.rs"
 
 [lints.rust]
 warnings = "deny"

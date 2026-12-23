@@ -1,0 +1,45 @@
+name: benchmarks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sql-head-to-head:
+    name: sable-sql vs SQLite vs PostgreSQL
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: bench
+          POSTGRES_DB: bench
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install sqlite3 and psql clients
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sqlite3 postgresql-client
+      - name: Run head-to-head SQL benchmarks
+        run: |
+          cargo run --release -p sable-sql --bin sable-sql-bench -- \
+            --sqlite sqlite3 \
+            --psql "postgresql://postgres:bench@127.0.0.1:5432/bench" \
+            --runs 3 \
+            --format markdown | tee bench-results.md
+          cat bench-results.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sable-sql-benchmarks
+          path: bench-results.md

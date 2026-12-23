@@ -104,41 +104,63 @@ impl KWayMergeIter {
     }
 }
 
-/// User-facing scan helper that performs sequence filtering, per-key deduplication,
-/// and tombstone suppression over a `KWayMergeIter`.
-pub fn collect_visible_scan(
-    mut iter: KWayMergeIter,
+/// User-facing scan that performs sequence filtering, per-key deduplication, and tombstone
+/// suppression over a `KWayMergeIter`. It reads SSTables block by block as it goes.
+pub struct ScanIter {
+    merged: KWayMergeIter,
     read_seq: u64,
-    start: Option<&[u8]>,
-    end: Option<&[u8]>,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let mut out = Vec::new();
-    let mut last_seen_key: Option<Vec<u8>> = None;
+    start: Option<Vec<u8>>,
+    end: Option<Vec<u8>>,
+    last_seen_key: Option<Vec<u8>>,
+}
 
-    while let Some((ikey, val)) = iter.next_raw()? {
-        if let Some(s) = start
-            && ikey.user_key.as_slice() < s
-        {
-            continue;
-        }
-        if let Some(e) = end
-            && ikey.user_key.as_slice() >= e
-        {
-            break;
-        }
-        if ikey.seq_num() > read_seq {
-            continue;
-        }
-        if last_seen_key.as_deref() == Some(ikey.user_key.as_slice()) {
-            continue;
-        }
-        last_seen_key = Some(ikey.user_key.clone());
-        if let Some(v) = val {
-            out.push((ikey.user_key, v));
+impl ScanIter {
+    /// Returns the live pairs of `merged` in `[start, end)` as of `read_seq`.
+    #[must_use]
+    pub fn new(
+        merged: KWayMergeIter,
+        read_seq: u64,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+    ) -> Self {
+        Self {
+            merged,
+            read_seq,
+            start: start.map(<[u8]>::to_vec),
+            end: end.map(<[u8]>::to_vec),
+            last_seen_key: None,
         }
     }
 
-    Ok(out)
+    fn next_visible(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        while let Some((ikey, val)) = self.merged.next_raw()? {
+            if self.start.as_ref().is_some_and(|s| ikey.user_key < *s) {
+                continue;
+            }
+            if self.end.as_ref().is_some_and(|e| ikey.user_key >= *e) {
+                break;
+            }
+            if ikey.seq_num() > self.read_seq {
+                continue;
+            }
+            if self.last_seen_key.as_ref() == Some(&ikey.user_key) {
+                continue;
+            }
+            self.last_seen_key = Some(ikey.user_key.clone());
+            if let Some(v) = val {
+                return Ok(Some((ikey.user_key, v)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Iterator for ScanIter {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_visible().transpose()
+    }
 }
 
 #[cfg(test)]
@@ -164,7 +186,8 @@ mod tests {
         ]);
 
         let merged = KWayMergeIter::new(vec![s1, s2]).unwrap();
-        let res = collect_visible_scan(merged, 10, None, None).unwrap();
+        let scan = ScanIter::new(merged, 10, None, None);
+        let res = scan.collect::<Result<Vec<_>>>().unwrap();
         assert_eq!(
             res,
             vec![
@@ -184,7 +207,8 @@ mod tests {
             (InternalKey::new(b"c".to_vec(), 3), Some(b"c3".to_vec())),
         ]);
         let merged_snap = KWayMergeIter::new(vec![s1b, s2b]).unwrap();
-        let res_snap = collect_visible_scan(merged_snap, 4, None, None).unwrap();
+        let scan = ScanIter::new(merged_snap, 4, None, None);
+        let res_snap = scan.collect::<Result<Vec<_>>>().unwrap();
         assert_eq!(
             res_snap,
             vec![

@@ -1,0 +1,358 @@
+
+# cargo-vet config file
+
+[cargo-vet]
+version = "0.10"
+
+[imports.bytecode-alliance]
+url = "https://raw.githubusercontent.com/bytecodealliance/wasmtime/main/supply-chain/audits.toml"
+
+[imports.google]
+url = "https://raw.githubusercontent.com/google/supply-chain/main/audits.toml"
+
+[imports.mozilla]
+url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
+
+[[exemptions.aho-corasick]]
+version = "1.1.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.asn1-rs]]
+version = "0.7.2"
+criteria = "safe-to-run"
+
+[[exemptions.asn1-rs-derive]]
+version = "0.6.0"
+criteria = "safe-to-run"
+
+[[exemptions.asn1-rs-impl]]
+version = "0.2.0"
+criteria = "safe-to-run"
+
+[[exemptions.autocfg]]
+version = "1.5.2"
+criteria = "safe-to-run"
+
+[[exemptions.aws-lc-rs]]
+version = "1.20.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.aws-lc-sys]]
+version = "0.48.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.block-buffer]]
+version = "0.12.3"
+criteria = "safe-to-run"
+
+[[exemptions.byteorder]]
+version = "1.5.1"
+criteria = "safe-to-run"
+
+[[exemptions.bytes]]
+version = "1.12.2"
+criteria = "safe-to-run"
+
+[[exemptions.cc]]
+version = "1.15.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.cfg-if]]
+version = "1.0.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.chacha20]]
+version = "0.10.2"
+criteria = "safe-to-run"
+
+[[exemptions.cmake]]
+version = "0.1.58"
+criteria = "safe-to-deploy"
+
+[[exemptions.cmov]]
+version = "0.5.4"
+criteria = "safe-to-run"
+
+[[exemptions.const-oid]]
+version = "0.10.3"
+criteria = "safe-to-run"
+
+[[exemptions.cpufeatures]]
+version = "0.3.2"
+criteria = "safe-to-run"
+
+[[exemptions.crypto-common]]
+version = "0.2.2"
+criteria = "safe-to-run"
+
+[[exemptions.ctutils]]
+version = "0.4.9"
+criteria = "safe-to-run"
+
+[[exemptions.data-encoding]]
+version = "2.11.1"
+criteria = "safe-to-run"
+
+[[exemptions.der-parser]]
+version = "10.0.0"
+criteria = "safe-to-run"
+
+[[exemptions.deranged]]
+version = "0.5.9"
+criteria = "safe-to-run"
+
+[[exemptions.digest]]
+version = "0.11.3"
+criteria = "safe-to-run"
+
+[[exemptions.displaydoc]]
+version = "0.2.7"
+criteria = "safe-to-run"
+
+[[exemptions.find-msvc-tools]]
+version = "0.1.18"
+criteria = "safe-to-deploy"
+
+[[exemptions.getrandom]]
+version = "0.2.17"
+criteria = "safe-to-deploy"
+
+[[exemptions.getrandom]]
+version = "0.4.4"
+criteria = "safe-to-deploy"
+
+[[exemptions.hmac]]
+version = "0.13.0"
+criteria = "safe-to-run"
+
+[[exemptions.hybrid-array]]
+version = "0.4.16"
+criteria = "safe-to-run"
+
+[[exemptions.jobserver]]
+version = "0.1.36"
+criteria = "safe-to-deploy"
+
+[[exemptions.lazy_static]]
+version = "1.5.1"
+criteria = "safe-to-run"
+
+[[exemptions.libc]]
+version = "0.2.192"
+criteria = "safe-to-deploy"
+
+[[exemptions.md-5]]
+version = "0.11.0"
+criteria = "safe-to-run"
+
+[[exemptions.memchr]]
+version = "2.8.4"
+criteria = "safe-to-deploy"
+
+[[exemptions.num-bigint]]
+version = "0.4.8"
+criteria = "safe-to-run"
+
+[[exemptions.num-conv]]
+version = "0.2.2"
+criteria = "safe-to-run"
+
+[[exemptions.num-integer]]
+version = "0.1.47"
+criteria = "safe-to-run"
+
+[[exemptions.oid-registry]]
+version = "0.8.1"
+criteria = "safe-to-run"
+
+[[exemptions.once_cell]]
+version = "1.21.4"
+criteria = "safe-to-deploy"
+
+[[exemptions.pem]]
+version = "4.0.1"
+criteria = "safe-to-run"
+
+[[exemptions.postgres-protocol]]
+version = "0.6.13"
+criteria = "safe-to-run"
+
+[[exemptions.powerfmt]]
+version = "0.2.1"
+criteria = "safe-to-run"
+
+[[exemptions.proc-macro2]]
+version = "1.0.107"
+criteria = "safe-to-run"
+
+[[exemptions.r-efi]]
+version = "7.2.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.rand]]
+version = "0.10.5"
+criteria = "safe-to-run"
+
+[[exemptions.rand_core]]
+version = "0.10.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.rcgen]]
+version = "0.14.12"
+criteria = "safe-to-run"
+
+[[exemptions.regex]]
+version = "1.13.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.regex-automata]]
+version = "0.4.19"
+criteria = "safe-to-deploy"
+
+[[exemptions.regex-syntax]]
+version = "0.8.12"
+criteria = "safe-to-deploy"
+
+[[exemptions.ring]]
+version = "0.17.14"
+criteria = "safe-to-deploy"
+
+[[exemptions.rusticata-macros]]
+version = "4.1.0"
+criteria = "safe-to-run"
+
+[[exemptions.rustls]]
+version = "0.23.49"
+criteria = "safe-to-deploy"
+
+[[exemptions.rustls-pki-types]]
+version = "1.16.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.rustls-webpki]]
+version = "0.103.17"
+criteria = "safe-to-deploy"
+
+[[exemptions.serde]]
+version = "1.0.230"
+criteria = "safe-to-run"
+
+[[exemptions.serde_core]]
+version = "1.0.230"
+criteria = "safe-to-run"
+
+[[exemptions.serde_derive]]
+version = "1.0.230"
+criteria = "safe-to-run"
+
+[[exemptions.sha2]]
+version = "0.11.3"
+criteria = "safe-to-run"
+
+[[exemptions.stringprep]]
+version = "0.1.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.subtle]]
+version = "2.6.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.syn]]
+version = "2.0.119"
+criteria = "safe-to-run"
+
+[[exemptions.syn]]
+version = "3.0.10"
+criteria = "safe-to-run"
+
+[[exemptions.thiserror]]
+version = "2.0.24"
+criteria = "safe-to-run"
+
+[[exemptions.thiserror-impl]]
+version = "2.0.24"
+criteria = "safe-to-run"
+
+[[exemptions.time]]
+version = "0.3.55"
+criteria = "safe-to-run"
+
+[[exemptions.time-core]]
+version = "0.1.9"
+criteria = "safe-to-run"
+
+[[exemptions.time-macros]]
+version = "0.2.32"
+criteria = "safe-to-run"
+
+[[exemptions.typenum]]
+version = "1.20.1"
+criteria = "safe-to-run"
+
+[[exemptions.unicode-ident]]
+version = "1.0.27"
+criteria = "safe-to-run"
+
+[[exemptions.unicode-properties]]
+version = "0.1.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.untrusted]]
+version = "0.7.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.wasi]]
+version = "0.11.1+wasi-snapshot-preview1"
+criteria = "safe-to-deploy"
+
+[[exemptions.windows-sys]]
+version = "0.52.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.windows-targets]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.windows_aarch64_gnullvm]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.windows_aarch64_msvc]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.windows_i686_gnu]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.windows_i686_gnullvm]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.windows_i686_msvc]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.windows_x86_64_gnu]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.windows_x86_64_gnullvm]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.windows_x86_64_msvc]]
+version = "0.52.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.x509-parser]]
+version = "0.18.1"
+criteria = "safe-to-run"
+
+[[exemptions.yasna]]
+version = "0.6.0"
+criteria = "safe-to-run"
+
+[[exemptions.zeroize]]
+version = "1.9.2"
+criteria = "safe-to-deploy"

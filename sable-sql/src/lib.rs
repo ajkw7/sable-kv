@@ -1,18 +1,33 @@
+mod array;
+pub mod auth;
+mod cancel;
 pub mod catalog;
+mod copy;
+mod cursor;
+pub mod datetime;
 pub mod db;
 pub mod encoding;
 pub mod error;
 pub mod exec;
 pub mod mvcc;
+mod pattern;
+mod pg_catalog;
 pub mod pgwire;
 pub mod planner;
+pub mod sequence;
+mod spool;
 pub mod sql;
+mod transport;
 pub mod types;
 
+pub use array::ArrayValue;
+pub use auth::Users;
+pub use cancel::CancelHandle;
+pub use datetime::{CurrentTime, Interval};
 pub use db::{Database, Session, TxStatus};
 pub use error::{Result, SqlError};
 pub use exec::QueryResult;
 pub use mvcc::{IsolationLevel, MvccStats, Transaction, TransactionManager};
-pub use pgwire::{PgServer, ShutdownHandle};
-pub use types::{ColumnDef, DataType, KeyValue, Schema, SchemaColumn, Value};
-
+pub use pgwire::{DEFAULT_MAX_CONNECTIONS, PgServer, ShutdownHandle};
+pub use transport::TlsConfig;
+pub use types::{ColumnDef, DataType, KeyValue, RegKind, Schema, SchemaColumn, Value};

@@ -3,9 +3,16 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use sable_kv::{Engine, Snapshot, WriteBatch};
+use sable_kv::{Engine, ScanIter, Snapshot, WriteBatch};
 
+use crate::cancel::CancelHandle;
+use crate::datetime::system_time;
 use crate::error::{Result, SqlError};
+use crate::exec::foreign_keys::{Check, check_deferred};
+use crate::exec::spill::{DEFAULT_WORK_MEM, Workspace};
+use crate::sequence::{Position, Sequence, Sequences, SessionNumbers};
+use crate::spool::Space;
+use crate::types::Value;
 
 /// Transaction isolation level supported by `sable-sql`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -88,6 +95,13 @@ struct TxManagerInner {
     next_tx_id: AtomicU64,
     commit_lock: Mutex<()>,
     tracker: Mutex<TrackerState>,
+    sequences: Sequences,
+}
+
+impl Drop for TxManagerInner {
+    fn drop(&mut self) {
+        self.sequences.close(&self.engine);
+    }
 }
 
 impl TransactionManager {
@@ -100,6 +114,7 @@ impl TransactionManager {
                 next_tx_id: AtomicU64::new(1),
                 commit_lock: Mutex::new(()),
                 tracker: Mutex::new(TrackerState::new()),
+                sequences: Sequences::default(),
             }),
         }
     }
@@ -130,15 +145,29 @@ impl TransactionManager {
             write_set: BTreeMap::new(),
             point_reads: BTreeSet::new(),
             range_reads: Vec::new(),
+            guarded_ranges: Vec::new(),
             savepoints: Vec::new(),
             undo_log: Vec::new(),
             finished: false,
+            cancel: CancelHandle::default(),
+            started: system_time(),
+            read_only: false,
+            defaults: TxModes::default(),
+            local_work_mem: None,
+            space: None,
+            numbers: SessionNumbers::default(),
+            deferred_checks: Vec::new(),
+            defer_all: None,
             manager: Arc::clone(&self.inner),
         })
     }
 
     /// Validates and atomically commits `tx`, returning the commit sequence number.
     pub fn commit(&self, mut tx: Transaction) -> Result<u64> {
+        if let Err(e) = check_deferred(&mut tx) {
+            self.rollback(tx);
+            return Err(e);
+        }
         tx.finished = true;
 
         if tx.write_set.is_empty() {
@@ -183,6 +212,16 @@ impl TransactionManager {
                     break;
                 }
 
+                // Schema changes against concurrent row writes, for all isolation levels.
+                if tx
+                    .guarded_ranges
+                    .iter()
+                    .any(|r| range_was_written(written_keys, r))
+                {
+                    conflict_msg = Some("concurrent schema change or table write".into());
+                    break;
+                }
+
                 // Read-Write conflict detection for Serializable isolation.
                 if tx.isolation == IsolationLevel::Serializable {
                     for rkey in &tx.point_reads {
@@ -194,23 +233,12 @@ impl TransactionManager {
                     if conflict_msg.is_some() {
                         break;
                     }
-                    for (start, end) in &tx.range_reads {
-                        let start_idx = match start {
-                            Some(s) => {
-                                written_keys.partition_point(|k| k.as_slice() < s.as_slice())
-                            }
-                            None => 0,
-                        };
-                        if let Some(candidate) = written_keys.get(start_idx) {
-                            let within_end = match end {
-                                Some(e) => candidate.as_slice() < e.as_slice(),
-                                None => true,
-                            };
-                            if within_end {
-                                conflict_msg = Some("read-write conflict on range scan".into());
-                                break;
-                            }
-                        }
+                    if tx
+                        .range_reads
+                        .iter()
+                        .any(|r| range_was_written(written_keys, r))
+                    {
+                        conflict_msg = Some("read-write conflict on range scan".into());
                     }
                     if conflict_msg.is_some() {
                         break;
@@ -312,7 +340,51 @@ struct SavepointMark {
 }
 
 type KeyRange = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// Returns `true` if any of the sorted `written_keys` lies in `[start, end)`.
+fn range_was_written(written_keys: &[Vec<u8>], (start, end): &KeyRange) -> bool {
+    let start_idx = match start {
+        Some(s) => written_keys.partition_point(|k| k.as_slice() < s.as_slice()),
+        None => 0,
+    };
+    written_keys
+        .get(start_idx)
+        .is_some_and(|candidate| match end {
+            Some(e) => candidate.as_slice() < e.as_slice(),
+            None => true,
+        })
+}
+
+/// A scan of keys that reads them as they are needed, see [`Transaction::start_scan`].
+pub(crate) struct RangeScan {
+    /// What is left of the snapshot, after `next`.
+    base: Option<ScanIter>,
+    next: Option<(Vec<u8>, Vec<u8>)>,
+    /// Where the rest of the range begins.
+    start: Bound<Vec<u8>>,
+    end: Option<Vec<u8>>,
+}
+
 type UndoEntry = (Vec<u8>, Option<Option<Vec<u8>>>);
+
+/// The modes of a transaction, and what else a session can set.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TxModes {
+    pub isolation: IsolationLevel,
+    pub read_only: bool,
+    /// How many bytes one sort or table of a query may take in memory.
+    pub work_mem: u64,
+}
+
+impl Default for TxModes {
+    fn default() -> Self {
+        Self {
+            isolation: IsolationLevel::SnapshotIsolation,
+            read_only: false,
+            work_mem: DEFAULT_WORK_MEM,
+        }
+    }
+}
 
 /// Active MVCC transaction with buffered write-set, read-your-own-writes overlay,
 /// conflict tracking, and savepoint undo support.
@@ -324,10 +396,30 @@ pub struct Transaction {
     write_set: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     point_reads: BTreeSet<Vec<u8>>,
     range_reads: Vec<KeyRange>,
+    /// Ranges that must be unchanged at commit under every isolation level.
+    guarded_ranges: Vec<KeyRange>,
     savepoints: Vec<SavepointMark>,
     /// Undo log storing `(key, previous_write_set_entry)` when savepoints are active.
     undo_log: Vec<UndoEntry>,
     finished: bool,
+    cancel: CancelHandle,
+    /// Time at which this transaction began, in microseconds since 1970.
+    started: i64,
+    /// Whether statements may not change data.
+    read_only: bool,
+    /// The settings of the session, and the modes with which it starts transactions.
+    defaults: TxModes,
+    /// What `SET LOCAL work_mem` said, if anything.
+    local_work_mem: Option<u64>,
+    /// Where queries keep what is too large for `work_mem`.
+    space: Option<Space>,
+    /// The numbers that the session took from sequences.
+    numbers: SessionNumbers,
+    /// References to check before commit. Some may be from work that was rolled back to a
+    /// savepoint, which does no harm.
+    deferred_checks: Vec<(Check, Vec<Value>)>,
+    /// What `SET CONSTRAINTS ALL` said, if anything.
+    defer_all: Option<bool>,
     manager: Arc<TxManagerInner>,
 }
 
@@ -363,6 +455,138 @@ impl Transaction {
         self.isolation
     }
 
+    /// Returns the time that `now()` has in this transaction.
+    pub(crate) const fn started(&self) -> i64 {
+        self.started
+    }
+
+    pub(crate) const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub(crate) const fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    pub(crate) const fn session_defaults(&self) -> TxModes {
+        self.defaults
+    }
+
+    pub(crate) const fn set_session_defaults(&mut self, defaults: TxModes) {
+        self.defaults = defaults;
+    }
+
+    pub(crate) fn work_mem(&self) -> u64 {
+        self.local_work_mem.unwrap_or(self.defaults.work_mem)
+    }
+
+    pub(crate) const fn local_work_mem(&self) -> Option<u64> {
+        self.local_work_mem
+    }
+
+    pub(crate) const fn set_local_work_mem(&mut self, bytes: Option<u64>) {
+        self.local_work_mem = bytes;
+    }
+
+    pub(crate) fn set_space(&mut self, space: Space) {
+        self.space = Some(space);
+    }
+
+    pub(crate) fn workspace(&self) -> Workspace {
+        Workspace::new(self.space.clone(), self.work_mem(), self.cancel.clone())
+    }
+
+    /// Returns how much the session has written to temporary files.
+    pub(crate) fn temporary_bytes(&self) -> u64 {
+        self.space.as_ref().map_or(0, Space::written)
+    }
+
+    pub(crate) fn set_session_numbers(&mut self, numbers: SessionNumbers) {
+        self.numbers = numbers;
+    }
+
+    pub(crate) const fn session_numbers(&self) -> &SessionNumbers {
+        &self.numbers
+    }
+
+    /// Takes the next number of a sequence, which stays taken if this transaction is rolled back.
+    pub(crate) fn next_number(&mut self, sequence: &Sequence) -> Result<i64> {
+        if self.read_only {
+            return Err(SqlError::read_only_tx());
+        }
+        let number = (self.manager.sequences).next(&self.manager.engine, sequence, |key| {
+            self.committed_before(key)
+        })?;
+        self.numbers.remember(sequence, number, true);
+        Ok(number)
+    }
+
+    /// Makes `number` the last one that was taken, or else the next one.
+    pub(crate) fn set_number(
+        &mut self,
+        sequence: &Sequence,
+        number: i64,
+        is_taken: bool,
+    ) -> Result<()> {
+        if self.read_only {
+            return Err(SqlError::read_only_tx());
+        }
+        (self.manager.sequences).set(&self.manager.engine, sequence, number, is_taken)?;
+        if is_taken {
+            self.numbers.remember(sequence, number, false);
+        }
+        Ok(())
+    }
+
+    /// Returns where the counter of a sequence is.
+    pub(crate) fn sequence_position(&self, sequence: &Sequence) -> Result<Position> {
+        (self.manager.sequences).position(&self.manager.engine, sequence, |key| {
+            self.committed_before(key)
+        })
+    }
+
+    /// Like [`Transaction::sequence_position`], before the options of the sequence change.
+    pub(crate) fn settle_sequence(&self, sequence: &Sequence) -> Result<Position> {
+        (self.manager.sequences).settle(&self.manager.engine, sequence, |key| {
+            self.committed_before(key)
+        })
+    }
+
+    /// Reads a value as it was when this transaction began.
+    fn committed_before(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        match &self.snapshot {
+            Some(snapshot) => Ok(snapshot.get(key)?),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns whether a constraint that can be deferred is, which it is by default if
+    /// `initially`.
+    pub(crate) fn defers_constraints(&self, initially: bool) -> bool {
+        self.defer_all.unwrap_or(initially)
+    }
+
+    pub(crate) const fn set_defers_constraints(&mut self, deferred: bool) {
+        self.defer_all = Some(deferred);
+    }
+
+    pub(crate) fn defer_check(&mut self, check: Check, values: Vec<Value>) {
+        self.deferred_checks.push((check, values));
+    }
+
+    pub(crate) fn take_deferred_checks(&mut self) -> Vec<(Check, Vec<Value>)> {
+        std::mem::take(&mut self.deferred_checks)
+    }
+
+    pub(crate) fn set_cancel_handle(&mut self, cancel: CancelHandle) {
+        self.cancel = cancel;
+    }
+
+    /// Fails if the running statement was cancelled. Called wherever a statement may take long.
+    pub(crate) fn check_cancelled(&self) -> Result<()> {
+        self.cancel.check()
+    }
+
     /// Reads the value for `key` with read-your-own-writes semantics.
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         if self.isolation == IsolationLevel::Serializable {
@@ -387,6 +611,13 @@ impl Transaction {
         if self.isolation == IsolationLevel::Serializable {
             self.range_reads
                 .push((start.map(<[u8]>::to_vec), end.map(<[u8]>::to_vec)));
+        }
+
+        // `BTreeMap::range` panics for these.
+        if let (Some(start), Some(end)) = (start, end)
+            && start >= end
+        {
+            return Ok(Vec::new());
         }
 
         let snap = self
@@ -452,6 +683,73 @@ impl Transaction {
         Ok(out)
     }
 
+    /// Like [`Transaction::scan`], for [`Transaction::scan_next`]. The whole range counts as read.
+    pub(crate) fn start_scan(&mut self, start: &[u8], end: Option<&[u8]>) -> Result<RangeScan> {
+        if self.isolation == IsolationLevel::Serializable {
+            self.range_reads
+                .push((Some(start.to_vec()), end.map(<[u8]>::to_vec)));
+        }
+        let snap = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| SqlError::Internal("transaction snapshot already released".into()))?;
+        Ok(RangeScan {
+            base: Some(snap.iter(Some(start), end)?),
+            next: None,
+            start: Bound::Included(start.to_vec()),
+            end: end.map(<[u8]>::to_vec),
+        })
+    }
+
+    /// Returns the next pair of `scan`. The transaction must not write to its range before the
+    /// last one.
+    pub(crate) fn scan_next(&self, scan: &mut RangeScan) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        loop {
+            if scan.next.is_none()
+                && let Some(base) = &mut scan.base
+            {
+                scan.next = base.next().transpose()?;
+                if scan.next.is_none() {
+                    scan.base = None;
+                }
+            }
+            // `BTreeMap::range` panics if it ends before it starts.
+            let written = match (&scan.start, &scan.end) {
+                (Bound::Included(start), Some(end)) if start >= end => None,
+                (start, end) => {
+                    let end = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+                    let range = (start.as_ref().map(Vec::as_slice), end);
+                    self.write_set.range::<[u8], _>(range).next()
+                }
+            };
+            let stored = scan.next.as_ref().map(|(key, _)| key);
+            let Some((key, value)) = written.filter(|(key, _)| stored.is_none_or(|k| *key <= k))
+            else {
+                let stored = scan.next.take();
+                if let Some((key, _)) = &stored {
+                    scan.start = Bound::Excluded(key.clone());
+                }
+                return Ok(stored);
+            };
+            if stored == Some(key) {
+                scan.next = None;
+            }
+            scan.start = Bound::Excluded(key.clone());
+            if let Some(value) = value {
+                return Ok(Some((key.clone(), value.clone())));
+            }
+        }
+    }
+
+    /// Makes commit fail if another transaction commits a write to `[start, end)` after
+    /// this transaction's snapshot, whatever the isolation level.
+    pub fn guard_range(&mut self, start: Vec<u8>, end: Option<Vec<u8>>) {
+        let range = (Some(start), end);
+        if !self.guarded_ranges.contains(&range) {
+            self.guarded_ranges.push(range);
+        }
+    }
+
     /// Buffers a key-value write in this transaction's write-set.
     pub fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
         if !self.savepoints.is_empty() {
@@ -470,6 +768,15 @@ impl Transaction {
         } else {
             self.write_set.insert(key, None);
         }
+    }
+
+    pub(crate) fn has_writes(&self) -> bool {
+        !self.write_set.is_empty()
+    }
+
+    /// Returns the number of savepoints that are nested at this point.
+    pub(crate) const fn savepoint_depth(&self) -> usize {
+        self.savepoints.len()
     }
 
     /// Creates a named savepoint capturing the current buffered write state.
@@ -540,5 +847,56 @@ impl Transaction {
             self.undo_log.clear();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A scan in steps must return the same as one at once, also for what the transaction wrote.
+    #[test]
+    fn scanning_in_steps_finds_the_same() {
+        let dir = std::env::temp_dir().join(format!("sable_scan_steps_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::open(&dir, sable_kv::EngineOptions::default()).unwrap();
+        let manager = TransactionManager::new(engine);
+        let mut state = 7u64;
+        let mut random = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        for round in 0..60u8 {
+            let mut tx = manager.begin(IsolationLevel::Serializable).unwrap();
+            for _ in 0..random(12) {
+                let key = vec![random(30) as u8; 1 + random(2) as usize];
+                match random(3) {
+                    0 => tx.delete(key),
+                    _ => tx.put(key, vec![round]),
+                }
+            }
+            for _ in 0..40 {
+                let (start, end) = ([random(32) as u8], [random(32) as u8]);
+                let end = (random(4) > 0).then_some(&end[..]);
+                let mut scan = tx.start_scan(&start, end).unwrap();
+                let mut found = Vec::new();
+                while let Some(pair) = tx.scan_next(&mut scan).unwrap() {
+                    found.push(pair);
+                }
+                assert!(tx.scan_next(&mut scan).unwrap().is_none());
+                assert_eq!(found, tx.scan(Some(&start), end).unwrap());
+                // Both note what they read.
+                assert_eq!(tx.range_reads.pop(), tx.range_reads.pop());
+            }
+            manager.commit(tx).unwrap();
+            if round == 30 {
+                manager.engine().compact_all().unwrap();
+            }
+        }
+        drop(manager);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

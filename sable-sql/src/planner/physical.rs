@@ -3,13 +3,14 @@ use std::fmt::Write;
 
 use crate::catalog::{IndexSchema, TableSchema};
 use crate::encoding::{
-    encode_memcomparable_tuple, encode_memcomparable_value, increment_prefix, index_prefix,
+    encode_memcomparable_tuple, encode_memcomparable_value, end_of_values, index_prefix,
     table_row_prefix,
 };
-use crate::planner::logical::{BoundAgg, BoundExpr, BoundOrderBy, LogicalPlan};
+use crate::pg_catalog::SystemTable;
+use crate::planner::logical::{BoundAgg, BoundExpr, BoundOrderBy, LogicalPlan, WorkingTable};
 use crate::planner::optimizer::{combine_conjuncts, split_conjuncts};
 use crate::sql::ast::{BinaryOp, JoinType};
-use crate::types::{Schema, Value};
+use crate::types::{DataType, Schema, Value};
 
 /// Physical execution plan selected by the optimizer.
 #[derive(Debug, Clone)]
@@ -42,6 +43,24 @@ pub enum PhysicalPlan {
         start_key: Vec<u8>,
         end_key: Option<Vec<u8>>,
         residual_filter: Option<BoundExpr>,
+        schema: Schema,
+    },
+    /// A scan in a subquery that finds its rows by values of the surrounding row. One of the
+    /// scans above takes its place each time these are known.
+    LateScan {
+        table: TableSchema,
+        alias: String,
+        filter: BoundExpr,
+        schema: Schema,
+    },
+    SystemScan {
+        table: &'static SystemTable,
+        alias: String,
+        schema: Schema,
+    },
+    Unnest {
+        input: Box<PhysicalPlan>,
+        sets: Vec<usize>,
         schema: Schema,
     },
     EmptyRelation {
@@ -95,6 +114,21 @@ pub enum PhysicalPlan {
         offset: usize,
         schema: Schema,
     },
+    Union {
+        inputs: Vec<PhysicalPlan>,
+        schema: Schema,
+    },
+    Recursive {
+        base: Box<PhysicalPlan>,
+        step: Box<PhysicalPlan>,
+        working: WorkingTable,
+        all: bool,
+        schema: Schema,
+    },
+    WorkingScan {
+        working: WorkingTable,
+        schema: Schema,
+    },
 }
 
 impl PhysicalPlan {
@@ -106,6 +140,9 @@ impl PhysicalPlan {
             | Self::PkPointScan { schema, .. }
             | Self::PkRangeScan { schema, .. }
             | Self::IndexScan { schema, .. }
+            | Self::LateScan { schema, .. }
+            | Self::SystemScan { schema, .. }
+            | Self::Unnest { schema, .. }
             | Self::EmptyRelation { schema, .. }
             | Self::Filter { schema, .. }
             | Self::Project { schema, .. }
@@ -114,7 +151,10 @@ impl PhysicalPlan {
             | Self::HashAggregate { schema, .. }
             | Self::Distinct { schema, .. }
             | Self::Sort { schema, .. }
-            | Self::LimitOffset { schema, .. } => schema,
+            | Self::LimitOffset { schema, .. }
+            | Self::Union { schema, .. }
+            | Self::Recursive { schema, .. }
+            | Self::WorkingScan { schema, .. } => schema,
         }
     }
 
@@ -187,6 +227,16 @@ impl PhysicalPlan {
                 }
                 let _ = writeln!(out);
             }
+            Self::LateScan { table, alias, .. } => {
+                let _ = writeln!(out, "{pad}LateScan {} ({alias})", table.name);
+            }
+            Self::SystemScan { table, alias, .. } => {
+                let _ = writeln!(out, "{pad}SystemScan {} ({alias})", table.name);
+            }
+            Self::Unnest { input, .. } => {
+                let _ = writeln!(out, "{pad}Unnest");
+                input.write_indent(out, depth + 1);
+            }
             Self::EmptyRelation {
                 produce_one_row, ..
             } => {
@@ -258,6 +308,20 @@ impl PhysicalPlan {
                 let _ = writeln!(out, "{pad}LimitOffset (limit={limit:?}, offset={offset})");
                 input.write_indent(out, depth + 1);
             }
+            Self::Union { inputs, .. } => {
+                let _ = writeln!(out, "{pad}Union");
+                for input in inputs {
+                    input.write_indent(out, depth + 1);
+                }
+            }
+            Self::Recursive { base, step, .. } => {
+                let _ = writeln!(out, "{pad}Recursive");
+                base.write_indent(out, depth + 1);
+                step.write_indent(out, depth + 1);
+            }
+            Self::WorkingScan { .. } => {
+                let _ = writeln!(out, "{pad}WorkingScan");
+            }
         }
     }
 }
@@ -272,7 +336,33 @@ pub fn plan_physical(plan: LogicalPlan) -> PhysicalPlan {
             filter,
             schema,
             ..
-        } => choose_scan_plan(table, alias, filter, schema),
+        } => match filter {
+            Some(filter) if finds_by_outer(&table, &filter) => PhysicalPlan::LateScan {
+                table,
+                alias,
+                filter,
+                schema,
+            },
+            filter => choose_scan_plan(table, alias, filter, schema),
+        },
+        LogicalPlan::SystemScan {
+            table,
+            alias,
+            schema,
+        } => PhysicalPlan::SystemScan {
+            table,
+            alias,
+            schema,
+        },
+        LogicalPlan::Unnest {
+            input,
+            sets,
+            schema,
+        } => PhysicalPlan::Unnest {
+            input: Box::new(plan_physical(*input)),
+            sets,
+            schema,
+        },
         LogicalPlan::EmptyRelation {
             produce_one_row,
             schema,
@@ -309,8 +399,10 @@ pub fn plan_physical(plan: LogicalPlan) -> PhysicalPlan {
             let p_left = plan_physical(*left);
             let p_right = plan_physical(*right);
 
-            if matches!(join_type, JoinType::Inner | JoinType::Left | JoinType::Right)
-                && let Some(on_expr) = on.clone()
+            if matches!(
+                join_type,
+                JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full
+            ) && let Some(on_expr) = on.clone()
             {
                 let (lkeys, rkeys, residual) = extract_equi_join_keys(on_expr, left_len);
                 if !lkeys.is_empty() {
@@ -368,6 +460,26 @@ pub fn plan_physical(plan: LogicalPlan) -> PhysicalPlan {
             offset,
             schema,
         },
+        LogicalPlan::Union { inputs, schema } => PhysicalPlan::Union {
+            inputs: inputs.into_iter().map(plan_physical).collect(),
+            schema,
+        },
+        LogicalPlan::Recursive {
+            base,
+            step,
+            working,
+            all,
+            schema,
+        } => PhysicalPlan::Recursive {
+            base: Box::new(plan_physical(*base)),
+            step: Box::new(plan_physical(*step)),
+            working,
+            all,
+            schema,
+        },
+        LogicalPlan::WorkingScan { working, schema } => {
+            PhysicalPlan::WorkingScan { working, schema }
+        }
     }
 }
 
@@ -510,12 +622,43 @@ fn extract_simple_preds(conjuncts: &[BoundExpr]) -> Vec<ExtractedPred> {
     out
 }
 
+/// Returns whether `filter` compares the first column of a key with a value that depends on the
+/// row around a subquery, so that an index may help once that value is known.
+fn finds_by_outer(table: &TableSchema, filter: &BoundExpr) -> bool {
+    fn is_late(expr: &BoundExpr) -> bool {
+        fn is_constant(expr: &BoundExpr) -> bool {
+            !matches!(expr, BoundExpr::Column { .. } | BoundExpr::Subquery(_))
+                && expr.children().into_iter().all(is_constant)
+        }
+        expr.uses_outer() && is_constant(expr)
+    }
+    let leads_key = |expr: &BoundExpr| {
+        let BoundExpr::Column { index, .. } = expr else {
+            return false;
+        };
+        (!table.has_hidden_rowid && table.primary_key.first() == Some(index))
+            || table
+                .indexes
+                .iter()
+                .any(|i| i.columns.first() == Some(index))
+    };
+    split_conjuncts(filter.clone()).iter().any(|c| match c {
+        BoundExpr::BinaryOp { left, op, right } if op.flip().is_some() => {
+            (leads_key(left) && is_late(right)) || (leads_key(right) && is_late(left))
+        }
+        BoundExpr::Between {
+            expr, low, high, ..
+        } => leads_key(expr) && (is_late(low) || is_late(high)),
+        _ => false,
+    })
+}
+
 struct CandidateAccess {
     score: u32,
     plan: PhysicalPlan,
 }
 
-fn choose_scan_plan(
+pub(crate) fn choose_scan_plan(
     table: TableSchema,
     alias: String,
     filter: Option<BoundExpr>,
@@ -551,9 +694,9 @@ fn choose_scan_plan(
                 },
             });
         } else if !pk_match.eq_vals.is_empty() || pk_match.has_range() {
-            let (start_key, end_key) =
-                build_range_bounds(table_row_prefix(table.id), &pk_match);
-            let score = 500 + (pk_match.eq_vals.len() as u32) * 20 + u32::from(pk_match.has_range()) * 5;
+            let (start_key, end_key) = build_range_bounds(table_row_prefix(table.id), &pk_match);
+            let score =
+                500 + (pk_match.eq_vals.len() as u32) * 20 + u32::from(pk_match.has_range()) * 5;
             // Always keep range predicates as residual for strict boundary accuracy (e.g., strict > or <).
             let residual = residual_from(&conjuncts, &pk_match.satisfied_exact);
             if best.as_ref().is_none_or(|b| score > b.score) {
@@ -627,6 +770,32 @@ impl KeyMatch {
     }
 }
 
+/// Casts a literal to a key column's type, also returning whether the cast kept its value.
+///
+/// An inexact value can only serve as an inclusive range bound, never as an equality key.
+fn cast_key_bound(val: &Value, target: DataType) -> Option<(Value, bool)> {
+    // Such a comparison is an error, which must not depend on whether an index is used.
+    let mismatches = |ty| matches!(ty, DataType::Text | DataType::Boolean | DataType::Array(_));
+    if val.data_type() != target && (mismatches(val.data_type()) || mismatches(target)) {
+        return None;
+    }
+    let casted = match (val, target) {
+        // Saturates where a cast fails, since a bound beyond all integers still limits the range.
+        (Value::Float64(f), DataType::Int64) if f.is_finite() => Value::Int64(*f as i64),
+        _ => val.cast_to(target).ok()?,
+    };
+    let exact = match (val, target) {
+        (Value::Int64(_) | Value::Float64(_), DataType::Int64 | DataType::Float64) => {
+            matches!(casted.sql_eq(val), Ok(Some(true)))
+        }
+        (value, target) if value.data_type().is_datetime() && target.is_datetime() => {
+            matches!(casted.sql_eq(val), Ok(Some(true)))
+        }
+        _ => true,
+    };
+    Some((casted, exact))
+}
+
 fn match_key_columns(table: &TableSchema, key_cols: &[usize], preds: &[ExtractedPred]) -> KeyMatch {
     let mut eq_vals = Vec::new();
     let mut lower: Option<(Value, bool)> = None;
@@ -640,7 +809,7 @@ fn match_key_columns(table: &TableSchema, key_cols: &[usize], preds: &[Extracted
             if p.col_idx == col_idx
                 && let RangeOp::Eq(val) = &p.op
                 && let Some(ct) = col_type
-                && let Ok(casted) = val.cast_to(ct)
+                && let Some((casted, true)) = cast_key_bound(val, ct)
             {
                 found_eq = Some((p.conj_idx, casted));
                 break;
@@ -659,22 +828,24 @@ fn match_key_columns(table: &TableSchema, key_cols: &[usize], preds: &[Extracted
             let Some(ct) = col_type else { continue };
             match &p.op {
                 RangeOp::Gt(v) => {
-                    if let Ok(c) = v.cast_to(ct) {
-                        lower = Some((c, false));
+                    // An inexact bound may itself match (`id > -5.5` includes -5).
+                    if let Some((c, exact)) = cast_key_bound(v, ct) {
+                        lower = Some((c, !exact));
                     }
                 }
                 RangeOp::GtEq(v) => {
-                    if let Ok(c) = v.cast_to(ct) {
+                    if let Some((c, _)) = cast_key_bound(v, ct) {
                         lower = Some((c, true));
                     }
                 }
                 RangeOp::Lt(v) => {
-                    if let Ok(c) = v.cast_to(ct) {
-                        upper = Some((c, false));
+                    // An inexact bound may itself match (`id < 5.5` includes 5).
+                    if let Some((c, exact)) = cast_key_bound(v, ct) {
+                        upper = Some((c, !exact));
                     }
                 }
                 RangeOp::LtEq(v) => {
-                    if let Ok(c) = v.cast_to(ct) {
+                    if let Some((c, _)) = cast_key_bound(v, ct) {
                         upper = Some((c, true));
                     }
                 }
@@ -709,16 +880,12 @@ fn build_range_bounds(base_prefix: Vec<u8>, km: &KeyMatch) -> (Vec<u8>, Option<V
         Some((hi, inclusive)) => {
             let mut e = eq_prefix;
             encode_memcomparable_value(&mut e, hi);
-            if *inclusive {
-                increment_prefix(&e)
-            } else {
-                Some(e)
-            }
+            if *inclusive { end_of_values(&e) } else { e }
         }
-        None => increment_prefix(&eq_prefix),
+        None => end_of_values(&eq_prefix),
     };
 
-    (start_key, end_key)
+    (start_key, Some(end_key))
 }
 
 fn residual_from(conjuncts: &[BoundExpr], satisfied: &BTreeSet<usize>) -> Option<BoundExpr> {
@@ -730,4 +897,3 @@ fn residual_from(conjuncts: &[BoundExpr], satisfied: &BTreeSet<usize>) -> Option
         .collect();
     combine_conjuncts(remaining)
 }
-

@@ -6,6 +6,7 @@ use std::path::Path;
 use crate::codec::{Decoder, encode_bytes};
 use crate::crc32::crc32;
 use crate::error::{Error, Result};
+use crate::sstable::SsTableMeta;
 
 /// Number of LSM levels (L0 overlapping + L1..L3 non-overlapping sorted runs).
 pub const NUM_LEVELS: usize = 4;
@@ -28,6 +29,19 @@ pub struct FileMeta {
 }
 
 impl FileMeta {
+    pub(crate) fn from_sst(meta: SsTableMeta, level: usize) -> Self {
+        Self {
+            id: meta.id,
+            level,
+            size_bytes: meta.size_bytes,
+            entry_count: meta.entry_count,
+            min_key: meta.min_key,
+            max_key: meta.max_key,
+            min_seq: meta.min_seq,
+            max_seq: meta.max_seq,
+        }
+    }
+
     /// Returns `true` if this file's key range overlaps `[min_k, max_k]`.
     #[must_use]
     pub fn overlaps(&self, min_k: &[u8], max_k: &[u8]) -> bool {
@@ -68,8 +82,15 @@ impl ManifestState {
         Self::decode(&buf)
     }
 
-    /// Atomically persists `self` to `MANIFEST` via `MANIFEST.tmp` + `sync_data` + `rename`.
+    /// Atomically persists `self` to `MANIFEST` via `MANIFEST.tmp` + `sync_data` + `rename`
+    /// + directory sync.
     pub fn save_atomic(&self, dir: &Path) -> Result<()> {
+        self.replace_file(dir)?;
+        sync_dir(dir)
+    }
+
+    /// Swaps in the new `MANIFEST` without making the rename itself durable.
+    pub(crate) fn replace_file(&self, dir: &Path) -> Result<()> {
         let tmp_path = dir.join(MANIFEST_TMP_FILE);
         let final_path = dir.join(MANIFEST_FILE);
         let encoded = self.encode()?;
@@ -195,6 +216,16 @@ impl ManifestState {
             levels,
         })
     }
+}
+
+/// Makes renames, creations and removals inside `dir` durable.
+///
+/// A no-op on Windows, where directories cannot be synced through `std`.
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    if cfg!(not(windows)) {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Removes orphaned `.sst.tmp` files, `MANIFEST.tmp`, and any `.sst` files

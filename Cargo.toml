@@ -12,6 +12,7 @@ license = "Apache-2.0"
 [lints.rust]
 warnings = "deny"
 unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }

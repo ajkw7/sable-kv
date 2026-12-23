@@ -153,3 +153,81 @@ pub fn decode_internal_entry(dec: &mut Decoder<'_>) -> Result<(InternalKey, Opti
     };
     Ok((InternalKey::new(user_key, seq), val))
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_value_type_from_u8_no_panic() {
+        let v: u8 = kani::any();
+        let res = ValueType::from_u8(v);
+        if v == 1 {
+            assert_eq!(res.ok(), Some(ValueType::Put));
+        } else if v == 2 {
+            assert_eq!(res.ok(), Some(ValueType::Delete));
+        } else {
+            assert!(res.is_err());
+        }
+    }
+
+    #[kani::proof]
+    fn proof_decoder_arbitrary_bytes_no_panic() {
+        let buf: [u8; 16] = kani::any();
+        let mut dec = Decoder::new(&buf);
+        let mut prev = dec.remaining();
+
+        let _ = dec.read_u8();
+        assert!(dec.remaining() <= prev);
+        prev = dec.remaining();
+
+        let _ = dec.read_u32();
+        assert!(dec.remaining() <= prev);
+        prev = dec.remaining();
+
+        let _ = dec.read_u64();
+        assert!(dec.remaining() <= prev);
+        prev = dec.remaining();
+
+        let _ = dec.read_bytes();
+        assert!(dec.remaining() <= prev);
+        prev = dec.remaining();
+
+        let fix_len: usize = kani::any();
+        kani::assume(fix_len <= 16);
+        let _ = dec.read_fixed(fix_len);
+        assert!(dec.remaining() <= prev);
+    }
+
+    #[kani::proof]
+    fn proof_encode_decode_bytes_roundtrip() {
+        let raw: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Some(slice) = raw.get(..len) {
+            let mut out = Vec::new();
+            let enc = encode_bytes(&mut out, slice);
+            assert!(enc.is_ok());
+            let mut dec = Decoder::new(&out);
+            let decoded = dec.read_bytes();
+            assert_eq!(decoded.ok(), Some(slice));
+            assert_eq!(dec.remaining(), 0);
+        }
+    }
+
+    #[kani::proof]
+    fn proof_internal_key_seq_ordering() {
+        let key: [u8; 4] = kani::any();
+        let seq_a: u64 = kani::any();
+        let seq_b: u64 = kani::any();
+        let ka = InternalKey::new(key.to_vec(), seq_a);
+        let kb = InternalKey::new(key.to_vec(), seq_b);
+        if seq_a > seq_b {
+            assert!(ka < kb);
+        } else if seq_a < seq_b {
+            assert!(ka > kb);
+        } else {
+            assert_eq!(ka, kb);
+        }
+    }
+}

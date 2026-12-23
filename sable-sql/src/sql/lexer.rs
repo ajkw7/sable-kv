@@ -1,4 +1,5 @@
 use crate::error::{Result, SqlError};
+use crate::types::literal_in_range;
 
 /// Source location for clear lexer and parser error reporting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +13,8 @@ pub struct Span {
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
+    /// Whether it is an identifier in quotes, in which upper case can matter.
+    pub is_quoted: bool,
 }
 
 /// Recognized SQL token kinds.
@@ -20,6 +23,8 @@ pub enum TokenKind {
     // Identifiers and literals
     Ident(String),
     IntLit(i64),
+    /// 9223372036854775808, which only fits `BIGINT` with a minus before it.
+    MinIntLit,
     FloatLit(f64),
     StringLit(String),
     Param(usize), // $1, $2, ...
@@ -70,7 +75,6 @@ pub enum TokenKind {
     Index,
     Unique,
     Primary,
-    Key,
     Default,
     If,
     Exists,
@@ -108,26 +112,36 @@ pub enum TokenKind {
     Boolean,
 
     // Operators and punctuation
-    Eq,       // =
-    NotEq,    // != or <>
-    Lt,       // <
-    LtEq,     // <=
-    Gt,       // >
-    GtEq,     // >=
-    Plus,     // +
-    Minus,    // -
-    Star,     // *
-    Slash,    // /
-    Percent,  // %
-    Concat,   // ||
+    Eq,      // =
+    NotEq,   // != or <>
+    Lt,      // <
+    LtEq,    // <=
+    Gt,      // >
+    GtEq,    // >=
+    Plus,    // +
+    Minus,   // -
+    Star,    // *
+    Slash,   // /
+    Percent, // %
+    Concat,  // ||
+    /// One of the operators that have a function here: those on patterns and arrays.
+    Operator(&'static str),
     ColonCol, // ::
+    Colon,    // :
     LParen,   // (
     RParen,   // )
-    Comma,    // ,
-    Semicolon,// ;
-    Dot,      // .
+    LBracket,
+    RBracket,
+    Comma,     // ,
+    Semicolon, // ;
+    Dot,       // .
     Eof,
 }
+
+/// The operators that become a [`TokenKind::Operator`], each before those that it begins with.
+const OPERATORS: [&str; 11] = [
+    "!~~*", "!~~", "!~*", "!~", "~~*", "~~", "~*", "~", "@>", "<@", "&&",
+];
 
 /// Tokenizes a SQL string into a vector of [`Token`]s ending with [`TokenKind::Eof`].
 pub fn tokenize(input: &str) -> Result<Vec<Token>> {
@@ -197,10 +211,11 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
             continue;
         }
 
-        // String literal: '...' with '' escaping
-        if ch == '\'' {
-            pos += 1;
-            col += 1;
+        // String literal: '...' with '' escaping, or E'...' that also has backslash escapes
+        let has_escapes = matches!(ch, 'e' | 'E') && chars.get(pos + 1) == Some(&'\'');
+        if ch == '\'' || has_escapes {
+            pos += 1 + usize::from(has_escapes);
+            col += 1 + usize::from(has_escapes);
             let mut s = String::new();
             let mut closed = false;
             while let Some(&c) = chars.get(pos) {
@@ -215,6 +230,12 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
                         closed = true;
                         break;
                     }
+                } else if c == '\\' && has_escapes {
+                    let start = pos;
+                    s.push(string_escape(&chars, &mut pos).ok_or_else(|| {
+                        SqlError::Lex(format!("invalid escape at line {line}, col {col}"))
+                    })?);
+                    col += pos - start;
                 } else {
                     if c == '\n' {
                         line += 1;
@@ -235,6 +256,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
             tokens.push(Token {
                 kind: TokenKind::StringLit(s),
                 span,
+                is_quoted: false,
             });
             continue;
         }
@@ -272,6 +294,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
             tokens.push(Token {
                 kind: TokenKind::Ident(ident),
                 span,
+                is_quoted: true,
             });
             continue;
         }
@@ -290,15 +313,20 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
                     break;
                 }
             }
-            let idx = digits.parse::<usize>().ok().filter(|&n| n >= 1).ok_or_else(|| {
-                SqlError::Lex(format!(
-                    "invalid parameter marker at line {}, col {}",
-                    span.line, span.col
-                ))
-            })?;
+            let idx = digits
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| {
+                    SqlError::Lex(format!(
+                        "invalid parameter marker at line {}, col {}",
+                        span.line, span.col
+                    ))
+                })?;
             tokens.push(Token {
                 kind: TokenKind::Param(idx),
                 span,
+                is_quoted: false,
             });
             continue;
         }
@@ -312,7 +340,9 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
                     num.push(c);
                     pos += 1;
                     col += 1;
-                } else if c == '.' && !is_float && chars.get(pos + 1).is_some_and(char::is_ascii_digit)
+                } else if c == '.'
+                    && !is_float
+                    && chars.get(pos + 1).is_some_and(char::is_ascii_digit)
                 {
                     is_float = true;
                     num.push(c);
@@ -351,9 +381,11 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
                         span.line, span.col
                     ))
                 })?;
-                TokenKind::FloatLit(f)
+                TokenKind::FloatLit(literal_in_range(&num, f)?)
             } else if let Ok(n) = num.parse::<i64>() {
                 TokenKind::IntLit(n)
+            } else if num.parse() == Ok(i64::MIN.unsigned_abs()) {
+                TokenKind::MinIntLit
             } else {
                 let f = num.parse::<f64>().map_err(|_| {
                     SqlError::Lex(format!(
@@ -361,9 +393,13 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
                         span.line, span.col
                     ))
                 })?;
-                TokenKind::FloatLit(f)
+                TokenKind::FloatLit(literal_in_range(&num, f)?)
             };
-            tokens.push(Token { kind, span });
+            tokens.push(Token {
+                kind,
+                span,
+                is_quoted: false,
+            });
             continue;
         }
 
@@ -380,7 +416,24 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
                 }
             }
             let kind = keyword_or_ident(&word);
-            tokens.push(Token { kind, span });
+            tokens.push(Token {
+                kind,
+                span,
+                is_quoted: false,
+            });
+            continue;
+        }
+
+        let rest = chars.get(pos..).unwrap_or_default();
+        let is_next = |op: &&&str| op.chars().eq(rest.iter().copied().take(op.len()));
+        if let Some(op) = OPERATORS.iter().find(is_next) {
+            pos += op.len();
+            col += op.len();
+            tokens.push(Token {
+                kind: TokenKind::Operator(op),
+                span,
+                is_quoted: false,
+            });
             continue;
         }
 
@@ -392,6 +445,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
             ('>', Some('=')) => (TokenKind::GtEq, 2),
             ('|', Some('|')) => (TokenKind::Concat, 2),
             (':', Some(':')) => (TokenKind::ColonCol, 2),
+            (':', _) => (TokenKind::Colon, 1),
             ('=', _) => (TokenKind::Eq, 1),
             ('<', _) => (TokenKind::Lt, 1),
             ('>', _) => (TokenKind::Gt, 1),
@@ -402,6 +456,8 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
             ('%', _) => (TokenKind::Percent, 1),
             ('(', _) => (TokenKind::LParen, 1),
             (')', _) => (TokenKind::RParen, 1),
+            ('[', _) => (TokenKind::LBracket, 1),
+            (']', _) => (TokenKind::RBracket, 1),
             (',', _) => (TokenKind::Comma, 1),
             (';', _) => (TokenKind::Semicolon, 1),
             ('.', _) => (TokenKind::Dot, 1),
@@ -414,14 +470,57 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
         };
         pos += advance;
         col += advance;
-        tokens.push(Token { kind, span });
+        tokens.push(Token {
+            kind,
+            span,
+            is_quoted: false,
+        });
     }
 
     tokens.push(Token {
         kind: TokenKind::Eof,
         span: Span { line, col },
+        is_quoted: false,
     });
     Ok(tokens)
+}
+
+/// Reads the escape at `pos` in an `E'...'` string, such as `\n`, and moves `pos` behind it.
+fn string_escape(chars: &[char], pos: &mut usize) -> Option<char> {
+    let c = *chars.get(*pos + 1)?;
+    *pos += 2;
+    let has_hex = chars.get(*pos).is_some_and(char::is_ascii_hexdigit);
+    let mut code = |radix: u32, mut code: u32, min: usize, max: usize| {
+        let mut count = 0;
+        while count < max
+            && let Some(digit) = chars.get(*pos).and_then(|c| c.to_digit(radix))
+        {
+            *pos += 1;
+            count += 1;
+            code = code.checked_mul(radix)?.checked_add(digit)?;
+        }
+        (count >= min).then_some(code)
+    };
+    let code = match c {
+        'b' => 0x08,
+        'f' => 0x0c,
+        'n' => 0x0a,
+        'r' => 0x0d,
+        't' => 0x09,
+        '0'..='7' => ascii(code(8, c.to_digit(8)?, 0, 2)?)?,
+        'x' if has_hex => ascii(code(16, 0, 1, 2)?)?,
+        'u' => code(16, 0, 4, 4)?,
+        'U' => code(16, 0, 8, 8)?,
+        c => return Some(c),
+    };
+    // PostgreSQL has no text with this character.
+    char::from_u32(code).filter(|c| *c != '\0')
+}
+
+/// Escapes such as `\xc3` stand for bytes. Only those that are characters by themselves are
+/// supported.
+fn ascii(code: u32) -> Option<u32> {
+    (code < 0x80).then_some(code)
 }
 
 fn keyword_or_ident(word: &str) -> TokenKind {
@@ -471,7 +570,6 @@ fn keyword_or_ident(word: &str) -> TokenKind {
         "INDEX" => TokenKind::Index,
         "UNIQUE" => TokenKind::Unique,
         "PRIMARY" => TokenKind::Primary,
-        "KEY" => TokenKind::Key,
         "DEFAULT" => TokenKind::Default,
         "IF" => TokenKind::If,
         "EXISTS" => TokenKind::Exists,
@@ -500,8 +598,8 @@ fn keyword_or_ident(word: &str) -> TokenKind {
         "ANALYZE" => TokenKind::Analyze,
         "SHOW" => TokenKind::Show,
         "TABLES" => TokenKind::Tables,
-        "INT" | "INTEGER" | "SMALLINT" => TokenKind::Int,
-        "BIGINT" | "INT8" | "INT4" => TokenKind::BigInt,
+        "INT" | "INTEGER" | "INT4" => TokenKind::Int,
+        "BIGINT" | "INT8" => TokenKind::BigInt,
         "FLOAT" | "REAL" | "NUMERIC" | "DECIMAL" => TokenKind::Float,
         "DOUBLE" | "FLOAT8" => TokenKind::Double,
         "PRECISION" => TokenKind::Precision,
@@ -510,4 +608,3 @@ fn keyword_or_ident(word: &str) -> TokenKind {
         _ => TokenKind::Ident(word.to_string()),
     }
 }
-

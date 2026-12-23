@@ -146,3 +146,28 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_bloom_zero_false_negatives() {
+        let key: [u8; 4] = kani::any();
+        let bits_per_key: usize = kani::any();
+        kani::assume((1..=16).contains(&bits_per_key));
+        let keys = [key.as_slice()];
+        let bf = BloomFilter::from_keys(keys, 1, bits_per_key);
+        assert!(bf.may_contain(&key));
+    }
+
+    #[kani::proof]
+    fn proof_bloom_decode_arbitrary_no_panic() {
+        let raw: [u8; 16] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= raw.len());
+        if let Some(slice) = raw.get(..len) {
+            let _ = BloomFilter::decode(slice);
+        }
+    }
+}

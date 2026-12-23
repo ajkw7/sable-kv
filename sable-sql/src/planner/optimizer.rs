@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use crate::exec::expr::eval_expr;
 use crate::planner::logical::{BoundExpr, LogicalPlan};
 use crate::sql::ast::{BinaryOp, JoinType, UnaryOp};
+use crate::sql::parser::balanced_tree;
 use crate::types::Value;
 
 /// Runs all rule-based logical optimization passes to fixed effect:
@@ -37,13 +38,11 @@ pub fn split_conjuncts(expr: BoundExpr) -> Vec<BoundExpr> {
 /// Joins conjuncts back together with `AND`.
 #[must_use]
 pub fn combine_conjuncts(conjuncts: Vec<BoundExpr>) -> Option<BoundExpr> {
-    let mut iter = conjuncts.into_iter();
-    let first = iter.next()?;
-    Some(iter.fold(first, |acc, e| BoundExpr::BinaryOp {
-        left: Box::new(acc),
+    balanced_tree(conjuncts, &|left, right| BoundExpr::BinaryOp {
+        left: Box::new(left),
         op: BinaryOp::And,
-        right: Box::new(e),
-    }))
+        right: Box::new(right),
+    })
 }
 
 fn fold_constants_plan(plan: LogicalPlan) -> LogicalPlan {
@@ -133,31 +132,7 @@ fn fold_constants_plan(plan: LogicalPlan) -> LogicalPlan {
             aggs,
             schema,
         },
-        LogicalPlan::Distinct { input, schema } => LogicalPlan::Distinct {
-            input: Box::new(fold_constants_plan(*input)),
-            schema,
-        },
-        LogicalPlan::Sort {
-            input,
-            order_by,
-            schema,
-        } => LogicalPlan::Sort {
-            input: Box::new(fold_constants_plan(*input)),
-            order_by,
-            schema,
-        },
-        LogicalPlan::LimitOffset {
-            input,
-            limit,
-            offset,
-            schema,
-        } => LogicalPlan::LimitOffset {
-            input: Box::new(fold_constants_plan(*input)),
-            limit,
-            offset,
-            schema,
-        },
-        other @ LogicalPlan::EmptyRelation { .. } => other,
+        other => other.map_inputs(&fold_constants_plan),
     }
 }
 
@@ -283,35 +258,12 @@ pub fn fold_expr(expr: BoundExpr) -> BoundExpr {
 
 fn is_foldable_const(expr: &BoundExpr) -> bool {
     match expr {
-        BoundExpr::Literal(_) => true,
-        BoundExpr::Column { .. } | BoundExpr::Param(_) => false,
-        BoundExpr::UnaryOp { expr, .. }
-        | BoundExpr::IsNull { expr, .. }
-        | BoundExpr::Cast { expr, .. } => is_foldable_const(expr),
-        BoundExpr::BinaryOp { left, right, .. } => {
-            is_foldable_const(left) && is_foldable_const(right)
-        }
-        BoundExpr::InList { expr, list, .. } => {
-            is_foldable_const(expr) && list.iter().all(is_foldable_const)
-        }
-        BoundExpr::Between {
-            expr, low, high, ..
-        } => is_foldable_const(expr) && is_foldable_const(low) && is_foldable_const(high),
-        BoundExpr::Like { expr, pattern, .. } => {
-            is_foldable_const(expr) && is_foldable_const(pattern)
-        }
-        BoundExpr::Case {
-            operand,
-            when_then,
-            else_expr,
-        } => {
-            operand.as_deref().is_none_or(is_foldable_const)
-                && when_then
-                    .iter()
-                    .all(|(w, t)| is_foldable_const(w) && is_foldable_const(t))
-                && else_expr.as_deref().is_none_or(is_foldable_const)
-        }
-        BoundExpr::Function { args, .. } => args.iter().all(is_foldable_const),
+        BoundExpr::Column { .. }
+        | BoundExpr::Param(_)
+        | BoundExpr::ArrayParam(..)
+        | BoundExpr::Subquery(_)
+        | BoundExpr::Outer { .. } => false,
+        other => other.children().into_iter().all(is_foldable_const),
     }
 }
 
@@ -344,64 +296,7 @@ fn merge_filters(plan: LogicalPlan) -> LogicalPlan {
                 },
             }
         }
-        LogicalPlan::Project {
-            input,
-            exprs,
-            schema,
-        } => LogicalPlan::Project {
-            input: Box::new(merge_filters(*input)),
-            exprs,
-            schema,
-        },
-        LogicalPlan::Join {
-            left,
-            right,
-            join_type,
-            on,
-            schema,
-        } => LogicalPlan::Join {
-            left: Box::new(merge_filters(*left)),
-            right: Box::new(merge_filters(*right)),
-            join_type,
-            on,
-            schema,
-        },
-        LogicalPlan::Aggregate {
-            input,
-            group_by,
-            aggs,
-            schema,
-        } => LogicalPlan::Aggregate {
-            input: Box::new(merge_filters(*input)),
-            group_by,
-            aggs,
-            schema,
-        },
-        LogicalPlan::Distinct { input, schema } => LogicalPlan::Distinct {
-            input: Box::new(merge_filters(*input)),
-            schema,
-        },
-        LogicalPlan::Sort {
-            input,
-            order_by,
-            schema,
-        } => LogicalPlan::Sort {
-            input: Box::new(merge_filters(*input)),
-            order_by,
-            schema,
-        },
-        LogicalPlan::LimitOffset {
-            input,
-            limit,
-            offset,
-            schema,
-        } => LogicalPlan::LimitOffset {
-            input: Box::new(merge_filters(*input)),
-            limit,
-            offset,
-            schema,
-        },
-        other => other,
+        other => other.map_inputs(&merge_filters),
     }
 }
 
@@ -439,8 +334,39 @@ fn push_down_predicates(plan: LogicalPlan) -> LogicalPlan {
                     exprs,
                     schema: proj_schema,
                 } => {
+                    // Putting computed expressions into the predicate would evaluate them
+                    // twice, and let it grow without limit over nested queries.
+                    let is_simple = |c: &BoundExpr| {
+                        let mut cols = BTreeSet::new();
+                        c.collect_columns(&mut cols);
+                        cols.iter().all(|&i| {
+                            matches!(
+                                exprs.get(i),
+                                Some(
+                                    BoundExpr::Column { .. }
+                                        | BoundExpr::Literal(_)
+                                        | BoundExpr::Param(_)
+                                        | BoundExpr::Outer { .. }
+                                )
+                            )
+                        })
+                    };
+                    let (pushed, kept): (Vec<_>, Vec<_>) =
+                        conjuncts.into_iter().partition(is_simple);
                     let rewritten: Vec<BoundExpr> =
-                        conjuncts.into_iter().map(|c| c.substitute(&exprs)).collect();
+                        pushed.into_iter().map(|c| c.substitute(&exprs)).collect();
+                    if rewritten.is_empty() {
+                        return LogicalPlan::Filter {
+                            input: Box::new(LogicalPlan::Project {
+                                input: Box::new(push_down_predicates(*proj_input)),
+                                exprs,
+                                schema: proj_schema,
+                            }),
+                            predicate: combine_conjuncts(kept)
+                                .unwrap_or(BoundExpr::Literal(Value::Boolean(true))),
+                            schema,
+                        };
+                    }
                     let new_in_schema = proj_input.schema().clone();
                     let filtered = LogicalPlan::Filter {
                         input: proj_input,
@@ -448,10 +374,18 @@ fn push_down_predicates(plan: LogicalPlan) -> LogicalPlan {
                             .unwrap_or(BoundExpr::Literal(Value::Boolean(true))),
                         schema: new_in_schema,
                     };
-                    LogicalPlan::Project {
+                    let project = LogicalPlan::Project {
                         input: Box::new(push_down_predicates(filtered)),
                         exprs,
                         schema: proj_schema,
+                    };
+                    match combine_conjuncts(kept) {
+                        Some(predicate) => LogicalPlan::Filter {
+                            input: Box::new(project),
+                            predicate,
+                            schema,
+                        },
+                        None => project,
                     }
                 }
                 LogicalPlan::Join {
@@ -501,6 +435,8 @@ fn push_down_predicates(plan: LogicalPlan) -> LogicalPlan {
                                     keep_above.push(c);
                                 }
                             }
+                            // Rows of either side also come out without a match.
+                            JoinType::Full => keep_above.push(c),
                         }
                     }
 
@@ -561,64 +497,6 @@ fn push_down_predicates(plan: LogicalPlan) -> LogicalPlan {
                 },
             }
         }
-        LogicalPlan::Project {
-            input,
-            exprs,
-            schema,
-        } => LogicalPlan::Project {
-            input: Box::new(push_down_predicates(*input)),
-            exprs,
-            schema,
-        },
-        LogicalPlan::Join {
-            left,
-            right,
-            join_type,
-            on,
-            schema,
-        } => LogicalPlan::Join {
-            left: Box::new(push_down_predicates(*left)),
-            right: Box::new(push_down_predicates(*right)),
-            join_type,
-            on,
-            schema,
-        },
-        LogicalPlan::Aggregate {
-            input,
-            group_by,
-            aggs,
-            schema,
-        } => LogicalPlan::Aggregate {
-            input: Box::new(push_down_predicates(*input)),
-            group_by,
-            aggs,
-            schema,
-        },
-        LogicalPlan::Distinct { input, schema } => LogicalPlan::Distinct {
-            input: Box::new(push_down_predicates(*input)),
-            schema,
-        },
-        LogicalPlan::Sort {
-            input,
-            order_by,
-            schema,
-        } => LogicalPlan::Sort {
-            input: Box::new(push_down_predicates(*input)),
-            order_by,
-            schema,
-        },
-        LogicalPlan::LimitOffset {
-            input,
-            limit,
-            offset,
-            schema,
-        } => LogicalPlan::LimitOffset {
-            input: Box::new(push_down_predicates(*input)),
-            limit,
-            offset,
-            schema,
-        },
-        other => other,
+        other => other.map_inputs(&push_down_predicates),
     }
 }
-

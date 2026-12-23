@@ -16,10 +16,8 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(name: &str) -> PathBuf {
     let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "sable_sql_mvcc_{name}_{}_{id}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("sable_sql_mvcc_{name}_{}_{id}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
@@ -45,21 +43,29 @@ fn query_rows(res: &[QueryResult]) -> Vec<Vec<Value>> {
 fn snapshot_isolation_and_read_your_own_writes() {
     let dir = temp_dir("si_ryow");
     let db = Database::open(&dir, EngineOptions::default()).unwrap();
-    db.execute("CREATE TABLE kv (id INT PRIMARY KEY, val INT); INSERT INTO kv VALUES (1, 10), (2, 20);")
-        .unwrap();
+    db.execute(
+        "CREATE TABLE kv (id INT PRIMARY KEY, val INT); INSERT INTO kv VALUES (1, 10), (2, 20);",
+    )
+    .unwrap();
 
     let mut s1 = db.session();
     let mut s2 = db.session();
 
     s1.execute("BEGIN").unwrap();
-    assert_eq!(query_i64(&s1.execute("SELECT val FROM kv WHERE id = 1").unwrap()), 10);
+    assert_eq!(
+        query_i64(&s1.execute("SELECT val FROM kv WHERE id = 1").unwrap()),
+        10
+    );
 
     // s2 updates and commits after s1's snapshot.
     s2.execute("UPDATE kv SET val = 99 WHERE id = 1").unwrap();
     s2.execute("INSERT INTO kv VALUES (3, 30)").unwrap();
 
     // s1 must NOT see s2's committed writes.
-    assert_eq!(query_i64(&s1.execute("SELECT val FROM kv WHERE id = 1").unwrap()), 10);
+    assert_eq!(
+        query_i64(&s1.execute("SELECT val FROM kv WHERE id = 1").unwrap()),
+        10
+    );
     assert_eq!(
         query_rows(&s1.execute("SELECT id, val FROM kv ORDER BY id").unwrap()).len(),
         2
@@ -109,13 +115,18 @@ fn first_committer_wins_write_write_conflict() {
     s1.execute("BEGIN").unwrap();
     s2.execute("BEGIN").unwrap();
 
-    s1.execute("UPDATE accounts SET bal = 90 WHERE id = 1").unwrap();
-    s2.execute("UPDATE accounts SET bal = 80 WHERE id = 1").unwrap();
+    s1.execute("UPDATE accounts SET bal = 90 WHERE id = 1")
+        .unwrap();
+    s2.execute("UPDATE accounts SET bal = 80 WHERE id = 1")
+        .unwrap();
 
     s1.execute("COMMIT").unwrap();
     let err = s2.execute("COMMIT").unwrap_err();
     assert_eq!(err.sqlstate(), "40001");
-    assert_eq!(query_i64(&db.execute("SELECT bal FROM accounts WHERE id = 1").unwrap()), 90);
+    assert_eq!(
+        query_i64(&db.execute("SELECT bal FROM accounts WHERE id = 1").unwrap()),
+        90
+    );
     assert_eq!(db.mvcc_stats().conflict_aborts, 1);
     assert_eq!(db.mvcc_stats().retained_commit_history, 0);
 
@@ -140,17 +151,25 @@ fn serializable_prevents_write_skew() {
 
     // Both observe 2 doctors on call.
     assert_eq!(
-        query_i64(&s1.execute("SELECT COUNT(*) FROM doctors WHERE on_call = true").unwrap()),
+        query_i64(
+            &s1.execute("SELECT COUNT(*) FROM doctors WHERE on_call = true")
+                .unwrap()
+        ),
         2
     );
     assert_eq!(
-        query_i64(&s2.execute("SELECT COUNT(*) FROM doctors WHERE on_call = true").unwrap()),
+        query_i64(
+            &s2.execute("SELECT COUNT(*) FROM doctors WHERE on_call = true")
+                .unwrap()
+        ),
         2
     );
 
     // Each takes a DIFFERENT doctor off call.
-    s1.execute("UPDATE doctors SET on_call = false WHERE id = 1").unwrap();
-    s2.execute("UPDATE doctors SET on_call = false WHERE id = 2").unwrap();
+    s1.execute("UPDATE doctors SET on_call = false WHERE id = 1")
+        .unwrap();
+    s2.execute("UPDATE doctors SET on_call = false WHERE id = 2")
+        .unwrap();
 
     s1.execute("COMMIT").unwrap();
     let err = s2.execute("COMMIT").unwrap_err();
@@ -158,7 +177,10 @@ fn serializable_prevents_write_skew() {
 
     // Invariant preserved: at least 1 doctor remains on call!
     assert_eq!(
-        query_i64(&db.execute("SELECT COUNT(*) FROM doctors WHERE on_call = true").unwrap()),
+        query_i64(
+            &db.execute("SELECT COUNT(*) FROM doctors WHERE on_call = true")
+                .unwrap()
+        ),
         1
     );
 
@@ -169,8 +191,10 @@ fn serializable_prevents_write_skew() {
 fn serializable_prevents_phantom_read() {
     let dir = temp_dir("phantom");
     let db = Database::open(&dir, EngineOptions::default()).unwrap();
-    db.execute("CREATE TABLE items (id INT PRIMARY KEY, price INT); INSERT INTO items VALUES (1, 10);")
-        .unwrap();
+    db.execute(
+        "CREATE TABLE items (id INT PRIMARY KEY, price INT); INSERT INTO items VALUES (1, 10);",
+    )
+    .unwrap();
 
     let mut s1 = db.session();
     let mut s2 = db.session();
@@ -179,7 +203,10 @@ fn serializable_prevents_phantom_read() {
     s2.execute("BEGIN ISOLATION LEVEL SERIALIZABLE").unwrap();
 
     assert_eq!(
-        query_i64(&s1.execute("SELECT COUNT(*) FROM items WHERE price >= 0").unwrap()),
+        query_i64(
+            &s1.execute("SELECT COUNT(*) FROM items WHERE price >= 0")
+                .unwrap()
+        ),
         1
     );
     s2.execute("INSERT INTO items VALUES (2, 20)").unwrap();
@@ -241,14 +268,21 @@ fn persistence_across_reopen() {
             .unwrap();
         let mut s = db.session();
         s.execute("BEGIN").unwrap();
-        s.execute("INSERT INTO notes VALUES (2, 'uncommitted')").unwrap();
+        s.execute("INSERT INTO notes VALUES (2, 'uncommitted')")
+            .unwrap();
         // Dropped without COMMIT -> must NOT persist.
     }
 
     {
         let db = Database::open(&dir, EngineOptions::default()).unwrap();
-        let rows = query_rows(&db.execute("SELECT id, body FROM notes ORDER BY id").unwrap());
-        assert_eq!(rows, vec![vec![Value::Int64(1), Value::Text("saved".into())]]);
+        let rows = query_rows(
+            &db.execute("SELECT id, body FROM notes ORDER BY id")
+                .unwrap(),
+        );
+        assert_eq!(
+            rows,
+            vec![vec![Value::Int64(1), Value::Text("saved".into())]]
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -307,5 +341,69 @@ fn concurrent_transfers_preserve_total_sum() {
     assert_eq!(db.mvcc_stats().active_transactions, 0);
     assert_eq!(db.mvcc_stats().retained_commit_history, 0);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn schema_changes_conflict_with_concurrent_row_writes() {
+    let dir = temp_dir("ddl_dml");
+    let db = Database::open(&dir, EngineOptions::default()).unwrap();
+    db.execute(
+        "CREATE TABLE other (id INT PRIMARY KEY);
+         CREATE TABLE t (id INT PRIMARY KEY, k INT);
+         INSERT INTO t VALUES (1, 10), (2, 20);",
+    )
+    .unwrap();
+
+    let cases = [
+        (
+            "CREATE UNIQUE INDEX i ON t (k)",
+            "INSERT INTO t VALUES (3, 10)",
+        ),
+        (
+            "CREATE INDEX i ON t (k)",
+            "UPDATE t SET k = 30 WHERE id = 1",
+        ),
+        ("CREATE INDEX i ON t (k)", "DELETE FROM t WHERE id = 1"),
+        ("DROP TABLE t", "INSERT INTO t VALUES (3, 30)"),
+    ];
+    for (ddl, dml) in cases {
+        for ddl_first in [true, false] {
+            let (first, second) = if ddl_first { (ddl, dml) } else { (dml, ddl) };
+            let (mut s1, mut s2) = (db.session(), db.session());
+            for s in [&mut s1, &mut s2] {
+                s.execute("BEGIN").unwrap();
+            }
+            s1.execute(first).unwrap();
+            s2.execute(second).unwrap();
+            s1.execute("COMMIT").unwrap();
+            let err = s2.execute("COMMIT").unwrap_err();
+            assert_eq!(err.sqlstate(), "40001", "{first} then {second}");
+
+            db.execute("DROP TABLE IF EXISTS t").unwrap();
+            db.execute("CREATE TABLE t (id INT PRIMARY KEY, k INT); INSERT INTO t VALUES (1, 10), (2, 20);")
+                .unwrap();
+        }
+    }
+
+    // Row writes still do not conflict with each other or with DDL on another table.
+    let mut sessions = [db.session(), db.session(), db.session()];
+    let stmts = [
+        "INSERT INTO t VALUES (5, 5)",
+        "INSERT INTO t VALUES (6, 6)",
+        "DROP TABLE other",
+    ];
+    for s in &mut sessions {
+        s.execute("BEGIN").unwrap();
+    }
+    for (s, sql) in sessions.iter_mut().zip(stmts) {
+        s.execute(sql).unwrap();
+    }
+    for s in &mut sessions {
+        s.execute("COMMIT").unwrap();
+    }
+
+    drop(sessions);
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

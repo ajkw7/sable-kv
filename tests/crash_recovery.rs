@@ -263,3 +263,109 @@ fn tombstone_non_resurrection_across_3_plus_levels() {
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn failed_manifest_save_keeps_confirmed_writes() {
+    let dir = temp_dir("manifest_fail");
+    let opts = EngineOptions {
+        memtable_size_bytes: 512,
+        ..EngineOptions::default()
+    };
+    let key = |i: u32| format!("k-{i:03}").into_bytes();
+    let blocker = dir.join("MANIFEST.tmp");
+    {
+        let engine = Engine::open(&dir, opts.clone()).unwrap();
+        engine.put(b"first", b"1").unwrap();
+        engine.flush().unwrap();
+
+        // A directory in place of MANIFEST.tmp makes every manifest save fail.
+        std::fs::create_dir(&blocker).unwrap();
+        for i in 0..30 {
+            // The batch is durable in the WAL, so a failed automatic flush is not a failed write.
+            engine.put(&key(i), b"value-data-block").unwrap();
+        }
+        assert!(engine.stats().flush_failures > 0);
+        assert!(engine.flush().is_err());
+        engine.put(&key(30), b"value-data-block").unwrap();
+    }
+    std::fs::remove_dir(&blocker).unwrap();
+
+    for _ in 0..2 {
+        let engine = Engine::open(&dir, opts.clone()).unwrap();
+        assert_eq!(engine.get(b"first").unwrap(), Some(b"1".to_vec()));
+        for i in 0..31 {
+            assert_eq!(
+                engine.get(&key(i)).unwrap(),
+                Some(b"value-data-block".to_vec()),
+                "key {i}"
+            );
+        }
+        engine.flush().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_active_wal_is_an_error() {
+    let dir = temp_dir("missing_wal");
+    let opts = EngineOptions::default();
+    // A new database, an unflushed one and a flushed one all reopen.
+    drop(Engine::open(&dir, opts.clone()).unwrap());
+    let engine = Engine::open(&dir, opts.clone()).unwrap();
+    engine.put(b"a", b"1").unwrap();
+    engine.flush().unwrap();
+    drop(engine);
+    drop(Engine::open(&dir, opts.clone()).unwrap());
+
+    std::fs::remove_file(find_wal_file(&dir)).unwrap();
+    assert!(matches!(
+        Engine::open(&dir, opts.clone()),
+        Err(Error::Corruption(_))
+    ));
+    // Losing MANIFEST as well must not look like a new database and delete the SSTables.
+    std::fs::remove_file(dir.join("MANIFEST")).unwrap();
+    assert!(matches!(
+        Engine::open(&dir, opts),
+        Err(Error::Corruption(_))
+    ));
+    assert!(
+        std::fs::read_dir(&dir).unwrap().any(|e| e
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|x| x == "sst"))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn second_process_cannot_open_the_same_directory() {
+    const CHILD_DIR: &str = "SABLE_KV_LOCK_TEST_DIR";
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        // Running as the second process started below.
+        match Engine::open(dir, EngineOptions::default()) {
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+            Err(e) => panic!("unexpected error: {e}"),
+            Ok(_) => panic!("opened a locked database"),
+        }
+    }
+
+    let dir = temp_dir("lock");
+    let engine = Engine::open(&dir, EngineOptions::default()).unwrap();
+    engine.put(b"a", b"1").unwrap();
+    assert!(Engine::open(&dir, EngineOptions::default()).is_err());
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "second_process_cannot_open_the_same_directory"])
+        .env(CHILD_DIR, &dir)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // The lock file left behind does not block a later open.
+    drop(engine);
+    let engine = Engine::open(&dir, EngineOptions::default()).unwrap();
+    assert_eq!(engine.get(b"a").unwrap(), Some(b"1".to_vec()));
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

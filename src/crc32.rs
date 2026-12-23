@@ -73,3 +73,33 @@ mod tests {
         assert_eq!(h.finalize(), crc32(b"hello world"));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_crc32_no_panic_and_deterministic() {
+        let data: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= data.len());
+        if let Some(slice) = data.get(..len) {
+            assert_eq!(crc32(slice), crc32(slice));
+        }
+    }
+
+    #[kani::proof]
+    fn proof_crc32_detects_single_bit_flip() {
+        let mut data: [u8; 4] = kani::any();
+        let byte_idx: usize = kani::any();
+        let bit_idx: u8 = kani::any();
+        kani::assume(byte_idx < data.len());
+        kani::assume(bit_idx < 8);
+        let orig = crc32(&data);
+        if let Some(b) = data.get_mut(byte_idx) {
+            *b ^= 1u8 << bit_idx;
+        }
+        let flipped = crc32(&data);
+        assert_ne!(orig, flipped);
+    }
+}

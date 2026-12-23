@@ -1,7 +1,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::bloom::{BloomFilter, DEFAULT_BITS_PER_KEY};
 use crate::codec::{
@@ -9,6 +10,7 @@ use crate::codec::{
 };
 use crate::crc32::crc32;
 use crate::error::{Error, Result};
+use crate::manifest::sync_dir;
 use crate::memtable::LookupResult;
 
 /// Target size for uncompressed SSTable data blocks (4 KiB).
@@ -185,6 +187,9 @@ impl SsTableWriter {
         drop(self.writer);
 
         std::fs::rename(&self.tmp_path, &self.final_path)?;
+        if let Some(dir) = self.final_path.parent() {
+            sync_dir(dir)?;
+        }
 
         let min_key = self.first_user_key.unwrap_or_default();
         let max_key = self.last_user_key.unwrap_or_default();
@@ -258,6 +263,67 @@ fn decode_index(payload: &[u8]) -> Result<Vec<IndexEntry>> {
     Ok(entries)
 }
 
+/// How many SSTable files the process keeps open between reads.
+///
+/// Leaves room below the usual limits on open files (256 on macOS, 1024 on Linux) for
+/// sockets and other files. Tables beyond it are opened for each read instead.
+const MAX_KEPT_FILES: usize = if cfg!(windows) {
+    8192
+} else if cfg!(target_os = "linux") {
+    512
+} else if cfg!(unix) {
+    128
+} else {
+    // `read_exact_at` moves the cursor there, so files must not be shared.
+    0
+};
+
+static KEPT_FILES: FileBudget = FileBudget::new(MAX_KEPT_FILES);
+
+/// Counts the files kept open, up to `max`.
+struct FileBudget {
+    used: AtomicUsize,
+    max: usize,
+}
+
+impl FileBudget {
+    const fn new(max: usize) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// Wraps `file` to be kept open, or gives it back if the budget is used up.
+    fn keep(&'static self, file: File) -> std::result::Result<KeptFile, File> {
+        let mut used = self.used.load(Ordering::Relaxed);
+        while used < self.max {
+            match self.used.compare_exchange_weak(
+                used,
+                used + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(KeptFile { file, budget: self }),
+                Err(now) => used = now,
+            }
+        }
+        Err(file)
+    }
+}
+
+/// An open file that counts towards a [`FileBudget`] until it is dropped.
+struct KeptFile {
+    file: File,
+    budget: &'static FileBudget,
+}
+
+impl Drop for KeptFile {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Immutable SSTable reader with verified footer, sparse index, and Bloom filter.
 pub struct SsTableReader {
     id: u64,
@@ -268,9 +334,31 @@ pub struct SsTableReader {
     max_seq: u64,
     index: Vec<IndexEntry>,
     bloom: BloomFilter,
+    /// Opened by the first block read and kept, if `budget` allows it.
+    file: OnceLock<KeptFile>,
+    budget: &'static FileBudget,
+    /// Set once no MANIFEST refers to the file: the last user deletes it.
+    obsolete: AtomicBool,
+}
+
+impl Drop for SsTableReader {
+    fn drop(&mut self) {
+        if self.obsolete.load(Ordering::Acquire) {
+            // Close it first: not every Windows file system can delete open files.
+            drop(self.file.take());
+            // Best effort: the next open removes files that MANIFEST does not name.
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 impl SsTableReader {
+    /// Deletes the file when the last reference to this reader is dropped, so reads and
+    /// iterators that already hold it can finish.
+    pub(crate) fn mark_obsolete(&self) {
+        self.obsolete.store(true, Ordering::Release);
+    }
+
     /// Opens and verifies an SSTable at `path`.
     pub fn open(path: impl AsRef<Path>, id: u64) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
@@ -312,10 +400,10 @@ impl SsTableReader {
             )));
         }
 
-        let bloom_payload = read_checksummed_block(&mut file, bloom_offset, bloom_size)?;
+        let bloom_payload = read_checksummed_block(&file, bloom_offset, bloom_size)?;
         let bloom = BloomFilter::decode(&bloom_payload)?;
 
-        let index_payload = read_checksummed_block(&mut file, index_offset, index_size)?;
+        let index_payload = read_checksummed_block(&file, index_offset, index_size)?;
         let index = decode_index(&index_payload)?;
 
         Ok(Self {
@@ -327,6 +415,9 @@ impl SsTableReader {
             max_seq,
             index,
             bloom,
+            file: OnceLock::new(),
+            budget: &KEPT_FILES,
+            obsolete: AtomicBool::new(false),
         })
     }
 
@@ -355,6 +446,20 @@ impl SsTableReader {
         self.max_seq
     }
 
+    fn read_block(&self, offset: u64, size: u64) -> Result<Vec<u8>> {
+        if let Some(kept) = self.file.get() {
+            return read_checksummed_block(&kept.file, offset, size);
+        }
+        match self.budget.keep(File::open(&self.path)?) {
+            // If another thread was faster, its file is used and this one closed.
+            Ok(kept) => {
+                let kept = self.file.get_or_init(|| kept);
+                read_checksummed_block(&kept.file, offset, size)
+            }
+            Err(file) => read_checksummed_block(&file, offset, size),
+        }
+    }
+
     /// Performs a point lookup for `user_key` at `read_seq`.
     pub fn get(&self, user_key: &[u8], read_seq: u64, use_bloom: bool) -> Result<SstGetOutcome> {
         if use_bloom && !self.bloom.may_contain(user_key) {
@@ -371,8 +476,7 @@ impl SsTableReader {
             });
         };
 
-        let mut file = File::open(&self.path)?;
-        let block_payload = read_checksummed_block(&mut file, idx_entry.offset, idx_entry.size)?;
+        let block_payload = self.read_block(idx_entry.offset, idx_entry.size)?;
         let entries = decode_data_block(&block_payload)?;
 
         let mut saw_user_key = false;
@@ -445,8 +549,7 @@ impl SsTableIter {
                 return Ok(None);
             };
             self.next_block += 1;
-            let mut file = File::open(&self.reader.path)?;
-            let payload = read_checksummed_block(&mut file, idx_entry.offset, idx_entry.size)?;
+            let payload = self.reader.read_block(idx_entry.offset, idx_entry.size)?;
             self.current_entries = decode_data_block(&payload)?;
             self.entry_pos = 0;
         }
@@ -466,15 +569,47 @@ impl From<SstGetOutcome> for LookupResult {
     }
 }
 
-fn read_checksummed_block(file: &mut File, offset: u64, size: u64) -> Result<Vec<u8>> {
+/// Fills `buf` from `offset`. Safe to call on one file from several threads.
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+/// Fills `buf` from `offset`. Safe to call on one file from several threads.
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    use std::os::windows::fs::FileExt;
+
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = buf.get_mut(n..).unwrap_or_default();
+                offset += n as u64;
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Fills `buf` from `offset`. Moves the cursor, so `file` must not be shared.
+#[cfg(not(any(unix, windows)))]
+fn read_exact_at(mut file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buf)
+}
+
+fn read_checksummed_block(file: &File, offset: u64, size: u64) -> Result<Vec<u8>> {
     if size < 4 {
         return Err(Error::Corruption("block size < 4 bytes".into()));
     }
     let size_usize =
         usize::try_from(size).map_err(|_| Error::Corruption("block size exceeds usize".into()))?;
-    file.seek(SeekFrom::Start(offset))?;
     let mut buf = vec![0u8; size_usize];
-    file.read_exact(&mut buf)?;
+    read_exact_at(file, &mut buf, offset)?;
 
     let split = size_usize - 4;
     let payload = buf
@@ -552,6 +687,65 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_table(dir: &Path) -> SsTableReader {
+        let mut writer = SsTableWriter::create(dir, 1).unwrap();
+        for i in 0..2000u32 {
+            let k = InternalKey::new(format!("k-{i:04}").into_bytes(), u64::from(i + 1));
+            writer.add(&k, Some(format!("v-{i}").as_bytes())).unwrap();
+        }
+        writer.finish().unwrap();
+        SsTableReader::open(dir.join("000001.sst"), 1).unwrap()
+    }
+
+    fn assert_value(reader: &SsTableReader, i: u32) {
+        assert_eq!(
+            reader
+                .get(format!("k-{i:04}").as_bytes(), 5000, true)
+                .unwrap(),
+            SstGetOutcome::Value(format!("v-{i}").into_bytes())
+        );
+    }
+
+    #[test]
+    fn threads_share_one_kept_file() {
+        static BUDGET: FileBudget = FileBudget::new(1);
+        let dir = temp_dir("shared");
+        let mut reader = write_table(&dir);
+        reader.budget = &BUDGET;
+        std::thread::scope(|s| {
+            for t in 0..8u32 {
+                let reader = &reader;
+                s.spawn(move || {
+                    for i in 0..2000 {
+                        assert_value(reader, (i * 7 + t * 251) % 2000);
+                    }
+                });
+            }
+        });
+        assert_eq!(BUDGET.used.load(Ordering::Relaxed), 1);
+        assert!(reader.file.get().is_some());
+
+        reader.mark_obsolete();
+        drop(reader);
+        assert_eq!(BUDGET.used.load(Ordering::Relaxed), 0);
+        assert!(!dir.join("000001.sst").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_work_with_the_file_budget_used_up() {
+        static BUDGET: FileBudget = FileBudget::new(0);
+        let dir = temp_dir("budget");
+        let mut reader = write_table(&dir);
+        reader.budget = &BUDGET;
+        for i in (0..2000).step_by(97) {
+            assert_value(&reader, i);
+        }
+        assert!(reader.file.get().is_none());
+        drop(reader);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

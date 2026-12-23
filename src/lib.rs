@@ -13,5 +13,6 @@ pub mod wal;
 pub use compaction::CompactionConfig;
 pub use engine::{Engine, EngineOptions, EngineStats, Snapshot};
 pub use error::{Error, Result};
+pub use iter::ScanIter;
 pub use memtable::WriteBatch;
 pub use wal::SyncMode;

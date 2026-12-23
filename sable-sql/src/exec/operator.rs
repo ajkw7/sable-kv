@@ -1,17 +1,22 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, PoisonError};
 
 use crate::catalog::{IndexSchema, TableSchema};
 use crate::encoding::{
     decode_pk_from_index_key, decode_row, encode_row_key, increment_prefix, table_row_prefix,
 };
 use crate::error::Result;
-use crate::exec::expr::eval_expr;
-use crate::mvcc::Transaction;
-use crate::planner::logical::{AggFunc, BoundAgg, BoundExpr, BoundOrderBy};
-use crate::planner::physical::PhysicalPlan;
-use crate::sql::ast::JoinType;
-use crate::types::{KeyValue, Schema, Value};
+use crate::exec::aggregate::HashAggregateExec;
+use crate::exec::expr::{Inputs, eval_with};
+use crate::exec::join::{HashJoinExec, NestedLoopJoinExec};
+use crate::exec::spill::{Distinct, Rows, RowsReader, SeenRows, Sorted, Sorter};
+use crate::mvcc::{RangeScan, Transaction};
+use crate::pg_catalog::SystemTable;
+use crate::planner::logical::{BoundExpr, BoundOrderBy, SharedRows};
+use crate::planner::optimizer::fold_expr;
+use crate::planner::physical::{PhysicalPlan, choose_scan_plan};
+use crate::types::{Schema, Value, compare};
 
 /// Pull-based Volcano execution operator.
 pub trait Operator {
@@ -21,8 +26,31 @@ pub trait Operator {
 
 /// Builds an executable Volcano operator tree from a [`PhysicalPlan`].
 pub fn build_operator(plan: &PhysicalPlan, params: &[Value]) -> Box<dyn Operator> {
-    let params = params.to_vec();
+    let inputs = Inputs {
+        params: params.into(),
+        outer: Arc::new([]),
+    };
+    build_with(plan, &inputs)
+}
+
+pub(crate) fn build_with(plan: &PhysicalPlan, inputs: &Inputs) -> Box<dyn Operator> {
+    let params = inputs.clone();
     match plan {
+        PhysicalPlan::LateScan {
+            table,
+            alias,
+            filter,
+            schema,
+        } => {
+            let filter = fold_expr(filter.rewrite(&|e| match e {
+                BoundExpr::Outer { slot, .. } => {
+                    inputs.outer.get(*slot).cloned().map(BoundExpr::Literal)
+                }
+                _ => None,
+            }));
+            let scan = choose_scan_plan(table.clone(), alias.clone(), Some(filter), schema.clone());
+            build_with(&scan, inputs)
+        }
         PhysicalPlan::SeqScan {
             table,
             filter,
@@ -38,8 +66,7 @@ pub fn build_operator(plan: &PhysicalPlan, params: &[Value]) -> Box<dyn Operator
                 filter: filter.clone(),
                 params,
                 schema: schema.clone(),
-                rows: None,
-                pos: 0,
+                scan: None,
             })
         }
         PhysicalPlan::PkPointScan {
@@ -70,8 +97,7 @@ pub fn build_operator(plan: &PhysicalPlan, params: &[Value]) -> Box<dyn Operator
             filter: residual_filter.clone(),
             params,
             schema: schema.clone(),
-            rows: None,
-            pos: 0,
+            scan: None,
         }),
         PhysicalPlan::IndexScan {
             table,
@@ -89,8 +115,22 @@ pub fn build_operator(plan: &PhysicalPlan, params: &[Value]) -> Box<dyn Operator
             filter: residual_filter.clone(),
             params,
             schema: schema.clone(),
+            scan: None,
+        }),
+        PhysicalPlan::SystemScan { table, schema, .. } => Box::new(SystemScanExec {
+            table,
             rows: None,
-            pos: 0,
+            schema: schema.clone(),
+        }),
+        PhysicalPlan::Unnest {
+            input,
+            sets,
+            schema,
+        } => Box::new(UnnestExec {
+            input: build_with(input, &params),
+            sets: sets.clone(),
+            rows: Vec::new().into_iter(),
+            schema: schema.clone(),
         }),
         PhysicalPlan::EmptyRelation {
             produce_one_row,
@@ -104,21 +144,12 @@ pub fn build_operator(plan: &PhysicalPlan, params: &[Value]) -> Box<dyn Operator
             predicate,
             schema,
         } => Box::new(FilterExec {
-            input: build_operator(input, &params),
+            input: build_with(input, &params),
             predicate: predicate.clone(),
             params,
             schema: schema.clone(),
         }),
-        PhysicalPlan::Project {
-            input,
-            exprs,
-            schema,
-        } => Box::new(ProjectExec {
-            input: build_operator(input, &params),
-            exprs: exprs.clone(),
-            params,
-            schema: schema.clone(),
-        }),
+        PhysicalPlan::Sort { .. } | PhysicalPlan::Project { .. } => build_first(plan, inputs, None),
         PhysicalPlan::HashJoin {
             left,
             right,
@@ -127,64 +158,44 @@ pub fn build_operator(plan: &PhysicalPlan, params: &[Value]) -> Box<dyn Operator
             right_keys,
             residual_on,
             schema,
-        } => Box::new(HashJoinExec {
-            left: build_operator(left, &params),
-            right: build_operator(right, &params),
-            join_type: *join_type,
-            left_keys: left_keys.clone(),
-            right_keys: right_keys.clone(),
-            residual_on: residual_on.clone(),
+        } => Box::new(HashJoinExec::new(
+            [build_with(left, &params), build_with(right, &params)],
+            *join_type,
+            [left_keys.clone(), right_keys.clone()],
+            residual_on.clone(),
             params,
-            schema: schema.clone(),
-            output: None,
-            pos: 0,
-        }),
+            schema.clone(),
+        )),
         PhysicalPlan::NestedLoopJoin {
             left,
             right,
             join_type,
             on,
             schema,
-        } => Box::new(NestedLoopJoinExec {
-            left: build_operator(left, &params),
-            right: build_operator(right, &params),
-            join_type: *join_type,
-            on: on.clone(),
+        } => Box::new(NestedLoopJoinExec::new(
+            [build_with(left, &params), build_with(right, &params)],
+            *join_type,
+            on.clone(),
             params,
-            schema: schema.clone(),
-            output: None,
-            pos: 0,
-        }),
+            schema.clone(),
+        )),
         PhysicalPlan::HashAggregate {
             input,
             group_by,
             aggs,
             schema,
-        } => Box::new(HashAggregateExec {
-            input: build_operator(input, &params),
-            group_by: group_by.clone(),
-            aggs: aggs.clone(),
+        } => Box::new(HashAggregateExec::new(
+            build_with(input, &params),
+            group_by.clone(),
+            aggs.clone(),
             params,
-            schema: schema.clone(),
-            output: None,
-            pos: 0,
-        }),
+            schema.clone(),
+        )),
         PhysicalPlan::Distinct { input, schema } => Box::new(DistinctExec {
-            input: build_operator(input, &params),
-            seen: HashSet::new(),
+            input: build_with(input, &params),
+            distinct: None,
+            rest: None,
             schema: schema.clone(),
-        }),
-        PhysicalPlan::Sort {
-            input,
-            order_by,
-            schema,
-        } => Box::new(SortExec {
-            input: build_operator(input, &params),
-            order_by: order_by.clone(),
-            params,
-            schema: schema.clone(),
-            sorted: None,
-            pos: 0,
         }),
         PhysicalPlan::LimitOffset {
             input,
@@ -192,13 +203,72 @@ pub fn build_operator(plan: &PhysicalPlan, params: &[Value]) -> Box<dyn Operator
             offset,
             schema,
         } => Box::new(LimitOffsetExec {
-            input: build_operator(input, &params),
+            input: build_first(input, &params, limit.and_then(|n| n.checked_add(*offset))),
             limit: *limit,
             offset: *offset,
             skipped: 0,
             emitted: 0,
             schema: schema.clone(),
         }),
+        PhysicalPlan::Union { inputs, schema } => Box::new(UnionExec {
+            inputs: inputs.iter().map(|i| build_with(i, &params)).collect(),
+            pos: 0,
+            schema: schema.clone(),
+        }),
+        PhysicalPlan::Recursive {
+            base,
+            step,
+            working,
+            all,
+            schema,
+        } => Box::new(RecursiveExec {
+            base: build_with(base, &params),
+            first_round: None,
+            step: (**step).clone(),
+            working: Arc::clone(&working.0),
+            params,
+            is_distinct: !all,
+            seen: None,
+            round: None,
+            reader: None,
+            schema: schema.clone(),
+        }),
+        PhysicalPlan::WorkingScan { working, schema } => Box::new(WorkingScanExec {
+            working: Arc::clone(&working.0),
+            rows: None,
+            reader: RowsReader::default(),
+            schema: schema.clone(),
+        }),
+    }
+}
+
+/// Like [`build_with`], if only the first `limit` rows are needed. Then a sort does not have to
+/// keep the others.
+fn build_first(plan: &PhysicalPlan, inputs: &Inputs, limit: Option<usize>) -> Box<dyn Operator> {
+    match plan {
+        PhysicalPlan::Sort {
+            input,
+            order_by,
+            schema,
+        } => Box::new(SortExec {
+            input: build_with(input, inputs),
+            order_by: order_by.clone(),
+            limit,
+            params: inputs.clone(),
+            schema: schema.clone(),
+            sorted: None,
+        }),
+        PhysicalPlan::Project {
+            input,
+            exprs,
+            schema,
+        } => Box::new(ProjectExec {
+            input: build_first(input, inputs, limit),
+            exprs: exprs.clone(),
+            params: inputs.clone(),
+            schema: schema.clone(),
+        }),
+        _ => build_with(plan, inputs),
     }
 }
 
@@ -207,10 +277,9 @@ struct SeqScanExec {
     start_key: Vec<u8>,
     end_key: Option<Vec<u8>>,
     filter: Option<BoundExpr>,
-    params: Vec<Value>,
+    params: Inputs,
     schema: Schema,
-    rows: Option<Vec<Vec<Value>>>,
-    pos: usize,
+    scan: Option<RangeScan>,
 }
 
 impl Operator for SeqScanExec {
@@ -219,20 +288,16 @@ impl Operator for SeqScanExec {
     }
 
     fn next(&mut self, tx: &mut Transaction) -> Result<Option<Vec<Value>>> {
-        if self.rows.is_none() {
-            let pairs = tx.scan(Some(&self.start_key), self.end_key.as_deref())?;
-            let mut decoded = Vec::with_capacity(pairs.len());
-            for (_, v) in pairs {
-                let mut row = decode_row(&v)?;
-                row.truncate(self.visible_cols);
-                decoded.push(row);
-            }
-            self.rows = Some(decoded);
-        }
-        while let Some(row) = self.rows.as_ref().and_then(|r| r.get(self.pos)).cloned() {
-            self.pos += 1;
+        let scan = match &mut self.scan {
+            Some(scan) => scan,
+            None => (self.scan).insert(tx.start_scan(&self.start_key, self.end_key.as_deref())?),
+        };
+        while let Some((_, bytes)) = tx.scan_next(scan)? {
+            tx.check_cancelled()?;
+            let mut row = decode_row(&bytes)?;
+            row.truncate(self.visible_cols);
             if let Some(ref pred) = self.filter
-                && eval_expr(pred, &row, &self.params)?.as_bool_opt()? != Some(true)
+                && eval_with(pred, &row, &self.params, tx)?.as_bool_opt()? != Some(true)
             {
                 continue;
             }
@@ -246,7 +311,7 @@ struct PkPointScanExec {
     key: Vec<u8>,
     visible_cols: usize,
     filter: Option<BoundExpr>,
-    params: Vec<Value>,
+    params: Inputs,
     schema: Schema,
     done: bool,
 }
@@ -267,7 +332,7 @@ impl Operator for PkPointScanExec {
         let mut row = decode_row(&bytes)?;
         row.truncate(self.visible_cols);
         if let Some(ref pred) = self.filter
-            && eval_expr(pred, &row, &self.params)?.as_bool_opt()? != Some(true)
+            && eval_with(pred, &row, &self.params, tx)?.as_bool_opt()? != Some(true)
         {
             return Ok(None);
         }
@@ -281,10 +346,9 @@ struct IndexScanExec {
     start_key: Vec<u8>,
     end_key: Option<Vec<u8>>,
     filter: Option<BoundExpr>,
-    params: Vec<Value>,
+    params: Inputs,
     schema: Schema,
-    rows: Option<Vec<Vec<Value>>>,
-    pos: usize,
+    scan: Option<RangeScan>,
 }
 
 impl Operator for IndexScanExec {
@@ -293,35 +357,98 @@ impl Operator for IndexScanExec {
     }
 
     fn next(&mut self, tx: &mut Transaction) -> Result<Option<Vec<Value>>> {
-        if self.rows.is_none() {
-            let pairs = tx.scan(Some(&self.start_key), self.end_key.as_deref())?;
-            let visible = self.table.visible_column_count();
-            let mut fetched = Vec::with_capacity(pairs.len());
-            for (ikey, _) in pairs {
-                let pk_vals = decode_pk_from_index_key(
-                    &ikey,
-                    self.index.columns.len(),
-                    self.table.primary_key.len(),
-                )?;
-                let row_key = encode_row_key(self.table.id, &pk_vals);
-                if let Some(bytes) = tx.get(&row_key)? {
-                    let mut row = decode_row(&bytes)?;
-                    row.truncate(visible);
-                    fetched.push(row);
-                }
-            }
-            self.rows = Some(fetched);
-        }
-        while let Some(row) = self.rows.as_ref().and_then(|r| r.get(self.pos)).cloned() {
-            self.pos += 1;
+        let scan = match &mut self.scan {
+            Some(scan) => scan,
+            None => (self.scan).insert(tx.start_scan(&self.start_key, self.end_key.as_deref())?),
+        };
+        while let Some((ikey, _)) = tx.scan_next(scan)? {
+            tx.check_cancelled()?;
+            let pk_vals = decode_pk_from_index_key(
+                &ikey,
+                self.index.columns.len(),
+                self.table.primary_key.len(),
+            )?;
+            let Some(bytes) = tx.get(&encode_row_key(self.table.id, &pk_vals))? else {
+                continue;
+            };
+            let mut row = decode_row(&bytes)?;
+            row.truncate(self.table.visible_column_count());
             if let Some(ref pred) = self.filter
-                && eval_expr(pred, &row, &self.params)?.as_bool_opt()? != Some(true)
+                && eval_with(pred, &row, &self.params, tx)?.as_bool_opt()? != Some(true)
             {
                 continue;
             }
             return Ok(Some(row));
         }
         Ok(None)
+    }
+}
+
+struct SystemScanExec {
+    table: &'static SystemTable,
+    rows: Option<std::vec::IntoIter<Vec<Value>>>,
+    schema: Schema,
+}
+
+impl Operator for SystemScanExec {
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    fn next(&mut self, tx: &mut Transaction) -> Result<Option<Vec<Value>>> {
+        tx.check_cancelled()?;
+        let rows = match &mut self.rows {
+            Some(rows) => rows,
+            None => self.rows.insert((self.table.rows)(tx)?.into_iter()),
+        };
+        Ok(rows.next())
+    }
+}
+
+struct UnnestExec {
+    input: Box<dyn Operator>,
+    sets: Vec<usize>,
+    /// What is left of the rows made from the current one of `input`.
+    rows: std::vec::IntoIter<Vec<Value>>,
+    schema: Schema,
+}
+
+impl Operator for UnnestExec {
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    fn next(&mut self, tx: &mut Transaction) -> Result<Option<Vec<Value>>> {
+        loop {
+            tx.check_cancelled()?;
+            if let Some(row) = self.rows.next() {
+                return Ok(Some(row));
+            }
+            let Some(row) = self.input.next(tx)? else {
+                return Ok(None);
+            };
+            let mut rows: Vec<Vec<Value>> = Vec::new();
+            let mut blank = row.clone();
+            for &idx in &self.sets {
+                if let Some(value) = blank.get_mut(idx) {
+                    *value = Value::Null;
+                }
+            }
+            for &idx in &self.sets {
+                let Some(Value::Array(array)) = row.get(idx).cloned() else {
+                    continue;
+                };
+                for (number, item) in array.into_items().into_iter().enumerate() {
+                    if number == rows.len() {
+                        rows.push(blank.clone());
+                    }
+                    if let Some(slot) = rows.get_mut(number).and_then(|r| r.get_mut(idx)) {
+                        *slot = item;
+                    }
+                }
+            }
+            self.rows = rows.into_iter();
+        }
     }
 }
 
@@ -348,7 +475,7 @@ impl Operator for EmptyRelationExec {
 struct FilterExec {
     input: Box<dyn Operator>,
     predicate: BoundExpr,
-    params: Vec<Value>,
+    params: Inputs,
     schema: Schema,
 }
 
@@ -359,7 +486,7 @@ impl Operator for FilterExec {
 
     fn next(&mut self, tx: &mut Transaction) -> Result<Option<Vec<Value>>> {
         while let Some(row) = self.input.next(tx)? {
-            if eval_expr(&self.predicate, &row, &self.params)?.as_bool_opt()? == Some(true) {
+            if eval_with(&self.predicate, &row, &self.params, tx)?.as_bool_opt()? == Some(true) {
                 return Ok(Some(row));
             }
         }
@@ -370,7 +497,7 @@ impl Operator for FilterExec {
 struct ProjectExec {
     input: Box<dyn Operator>,
     exprs: Vec<BoundExpr>,
-    params: Vec<Value>,
+    params: Inputs,
     schema: Schema,
 }
 
@@ -385,427 +512,17 @@ impl Operator for ProjectExec {
         };
         let mut out = Vec::with_capacity(self.exprs.len());
         for expr in &self.exprs {
-            out.push(eval_expr(expr, &row, &self.params)?);
+            out.push(eval_with(expr, &row, &self.params, tx)?);
         }
         Ok(Some(out))
     }
 }
 
-struct HashJoinExec {
-    left: Box<dyn Operator>,
-    right: Box<dyn Operator>,
-    join_type: JoinType,
-    left_keys: Vec<BoundExpr>,
-    right_keys: Vec<BoundExpr>,
-    residual_on: Option<BoundExpr>,
-    params: Vec<Value>,
-    schema: Schema,
-    output: Option<Vec<Vec<Value>>>,
-    pos: usize,
-}
-
-impl Operator for HashJoinExec {
-    fn schema(&self) -> &Schema {
-        &self.schema
-    }
-
-    fn next(&mut self, tx: &mut Transaction) -> Result<Option<Vec<Value>>> {
-        if self.output.is_none() {
-            let mut left_rows = Vec::new();
-            while let Some(r) = self.left.next(tx)? {
-                left_rows.push(r);
-            }
-            let mut right_rows = Vec::new();
-            while let Some(r) = self.right.next(tx)? {
-                right_rows.push(r);
-            }
-            let left_width = self.left.schema().len();
-            let right_width = self.right.schema().len();
-
-            // Build hash table on the right side (storing index so RIGHT JOIN tracks matches).
-            let mut table: HashMap<Vec<KeyValue>, Vec<usize>> = HashMap::new();
-            for (ridx, rrow) in right_rows.iter().enumerate() {
-                if let Some(key) = eval_join_key(&self.right_keys, rrow, &self.params)? {
-                    table.entry(key).or_default().push(ridx);
-                }
-            }
-
-            let mut right_matched = vec![false; right_rows.len()];
-            let mut out = Vec::new();
-
-            for lrow in &left_rows {
-                let mut matched = false;
-                if let Some(lkey) = eval_join_key(&self.left_keys, lrow, &self.params)?
-                    && let Some(matches) = table.get(&lkey)
-                {
-                    for &ridx in matches {
-                        if let Some(rrow) = right_rows.get(ridx) {
-                            let mut combined = Vec::with_capacity(left_width + right_width);
-                            combined.extend(lrow.iter().cloned());
-                            combined.extend(rrow.iter().cloned());
-                            let ok = match &self.residual_on {
-                                Some(on) => {
-                                    eval_expr(on, &combined, &self.params)?.as_bool_opt()?
-                                        == Some(true)
-                                }
-                                None => true,
-                            };
-                            if ok {
-                                matched = true;
-                                if let Some(flag) = right_matched.get_mut(ridx) {
-                                    *flag = true;
-                                }
-                                out.push(combined);
-                            }
-                        }
-                    }
-                }
-                if !matched && self.join_type == JoinType::Left {
-                    let mut combined = Vec::with_capacity(left_width + right_width);
-                    combined.extend(lrow.iter().cloned());
-                    combined.extend(std::iter::repeat_n(Value::Null, right_width));
-                    out.push(combined);
-                }
-            }
-
-            if self.join_type == JoinType::Right {
-                for (ridx, rrow) in right_rows.into_iter().enumerate() {
-                    if !right_matched.get(ridx).copied().unwrap_or(false) {
-                        let mut combined = Vec::with_capacity(left_width + right_width);
-                        combined.extend(std::iter::repeat_n(Value::Null, left_width));
-                        combined.extend(rrow);
-                        out.push(combined);
-                    }
-                }
-            }
-
-            self.output = Some(out);
-        }
-
-        let row = self.output.as_ref().and_then(|o| o.get(self.pos)).cloned();
-        if row.is_some() {
-            self.pos += 1;
-        }
-        Ok(row)
-    }
-}
-
-fn eval_join_key(
-    keys: &[BoundExpr],
-    row: &[Value],
-    params: &[Value],
-) -> Result<Option<Vec<KeyValue>>> {
-    let mut out = Vec::with_capacity(keys.len());
-    for k in keys {
-        let v = eval_expr(k, row, params)?;
-        if v.is_null() {
-            return Ok(None);
-        }
-        out.push(KeyValue(v));
-    }
-    Ok(Some(out))
-}
-
-struct NestedLoopJoinExec {
-    left: Box<dyn Operator>,
-    right: Box<dyn Operator>,
-    join_type: JoinType,
-    on: Option<BoundExpr>,
-    params: Vec<Value>,
-    schema: Schema,
-    output: Option<Vec<Vec<Value>>>,
-    pos: usize,
-}
-
-impl Operator for NestedLoopJoinExec {
-    fn schema(&self) -> &Schema {
-        &self.schema
-    }
-
-    fn next(&mut self, tx: &mut Transaction) -> Result<Option<Vec<Value>>> {
-        if self.output.is_none() {
-            let mut left_rows = Vec::new();
-            while let Some(r) = self.left.next(tx)? {
-                left_rows.push(r);
-            }
-            let mut right_rows = Vec::new();
-            while let Some(r) = self.right.next(tx)? {
-                right_rows.push(r);
-            }
-            let left_width = self.left.schema().len();
-            let right_width = self.right.schema().len();
-            let mut right_matched = vec![false; right_rows.len()];
-            let mut out = Vec::new();
-
-            for lrow in &left_rows {
-                let mut matched = false;
-                for (ridx, rrow) in right_rows.iter().enumerate() {
-                    let mut combined = Vec::with_capacity(left_width + right_width);
-                    combined.extend(lrow.iter().cloned());
-                    combined.extend(rrow.iter().cloned());
-                    let ok = match &self.on {
-                        Some(on) => {
-                            eval_expr(on, &combined, &self.params)?.as_bool_opt()? == Some(true)
-                        }
-                        None => true,
-                    };
-                    if ok {
-                        matched = true;
-                        if let Some(flag) = right_matched.get_mut(ridx) {
-                            *flag = true;
-                        }
-                        out.push(combined);
-                    }
-                }
-                if !matched && self.join_type == JoinType::Left {
-                    let mut combined = Vec::with_capacity(left_width + right_width);
-                    combined.extend(lrow.iter().cloned());
-                    combined.extend(std::iter::repeat_n(Value::Null, right_width));
-                    out.push(combined);
-                }
-            }
-
-            if self.join_type == JoinType::Right {
-                for (ridx, rrow) in right_rows.into_iter().enumerate() {
-                    if !right_matched.get(ridx).copied().unwrap_or(false) {
-                        let mut combined = Vec::with_capacity(left_width + right_width);
-                        combined.extend(std::iter::repeat_n(Value::Null, left_width));
-                        combined.extend(rrow);
-                        out.push(combined);
-                    }
-                }
-            }
-
-            self.output = Some(out);
-        }
-
-        let row = self.output.as_ref().and_then(|o| o.get(self.pos)).cloned();
-        if row.is_some() {
-            self.pos += 1;
-        }
-        Ok(row)
-    }
-}
-
-struct AggState {
-    count: u64,
-    sum_int: i64,
-    sum_float: f64,
-    is_float: bool,
-    has_value: bool,
-    min: Option<Value>,
-    max: Option<Value>,
-    seen: Option<HashSet<KeyValue>>,
-}
-
-impl AggState {
-    fn new(distinct: bool) -> Self {
-        Self {
-            count: 0,
-            sum_int: 0,
-            sum_float: 0.0,
-            is_float: false,
-            has_value: false,
-            min: None,
-            max: None,
-            seen: if distinct {
-                Some(HashSet::new())
-            } else {
-                None
-            },
-        }
-    }
-
-    fn accumulate(&mut self, func: AggFunc, val: Option<Value>) -> Result<()> {
-        if func == AggFunc::Count {
-            match val {
-                None => self.count += 1, // COUNT(*)
-                Some(Value::Null) => {}
-                Some(v) => {
-                    if let Some(ref mut seen) = self.seen
-                        && !seen.insert(KeyValue(v))
-                    {
-                        return Ok(());
-                    }
-                    self.count += 1;
-                }
-            }
-            return Ok(());
-        }
-
-        let Some(v) = val else { return Ok(()) };
-        if v.is_null() {
-            return Ok(());
-        }
-        if let Some(ref mut seen) = self.seen
-            && !seen.insert(KeyValue(v.clone()))
-        {
-            return Ok(());
-        }
-
-        self.has_value = true;
-        self.count += 1;
-        match func {
-            AggFunc::Sum | AggFunc::Avg => match v {
-                Value::Int64(n) => {
-                    if self.is_float {
-                        self.sum_float += n as f64;
-                    } else if let Some(s) = self.sum_int.checked_add(n) {
-                        self.sum_int = s;
-                    } else {
-                        self.is_float = true;
-                        self.sum_float = self.sum_int as f64 + n as f64;
-                    }
-                }
-                Value::Float64(f) => {
-                    if !self.is_float {
-                        self.is_float = true;
-                        self.sum_float = self.sum_int as f64;
-                    }
-                    self.sum_float += f;
-                }
-                _ => {
-                    let f = match v.cast_to(crate::types::DataType::Float64)? {
-                        Value::Float64(x) => x,
-                        _ => 0.0,
-                    };
-                    if !self.is_float {
-                        self.is_float = true;
-                        self.sum_float = self.sum_int as f64;
-                    }
-                    self.sum_float += f;
-                }
-            },
-            AggFunc::Min => {
-                let replace = match &self.min {
-                    None => true,
-                    Some(cur) => KeyValue(v.clone()) < KeyValue(cur.clone()),
-                };
-                if replace {
-                    self.min = Some(v);
-                }
-            }
-            AggFunc::Max => {
-                let replace = match &self.max {
-                    None => true,
-                    Some(cur) => KeyValue(v.clone()) > KeyValue(cur.clone()),
-                };
-                if replace {
-                    self.max = Some(v);
-                }
-            }
-            AggFunc::Count => {}
-        }
-        Ok(())
-    }
-
-    fn finalize(self, func: AggFunc) -> Value {
-        match func {
-            AggFunc::Count => Value::Int64(self.count as i64),
-            AggFunc::Sum => {
-                if !self.has_value {
-                    Value::Null
-                } else if self.is_float {
-                    Value::Float64(self.sum_float)
-                } else {
-                    Value::Int64(self.sum_int)
-                }
-            }
-            AggFunc::Avg => {
-                if !self.has_value || self.count == 0 {
-                    Value::Null
-                } else {
-                    let total = if self.is_float {
-                        self.sum_float
-                    } else {
-                        self.sum_int as f64
-                    };
-                    Value::Float64(total / self.count as f64)
-                }
-            }
-            AggFunc::Min => self.min.unwrap_or(Value::Null),
-            AggFunc::Max => self.max.unwrap_or(Value::Null),
-        }
-    }
-}
-
-struct HashAggregateExec {
-    input: Box<dyn Operator>,
-    group_by: Vec<BoundExpr>,
-    aggs: Vec<BoundAgg>,
-    params: Vec<Value>,
-    schema: Schema,
-    output: Option<Vec<Vec<Value>>>,
-    pos: usize,
-}
-
-impl Operator for HashAggregateExec {
-    fn schema(&self) -> &Schema {
-        &self.schema
-    }
-
-    fn next(&mut self, tx: &mut Transaction) -> Result<Option<Vec<Value>>> {
-        if self.output.is_none() {
-            let mut groups: HashMap<Vec<KeyValue>, Vec<AggState>> = HashMap::new();
-            let mut order: Vec<Vec<KeyValue>> = Vec::new();
-
-            while let Some(row) = self.input.next(tx)? {
-                let mut key = Vec::with_capacity(self.group_by.len());
-                for gb in &self.group_by {
-                    key.push(KeyValue(eval_expr(gb, &row, &self.params)?));
-                }
-                let entry = groups.entry(key.clone()).or_insert_with(|| {
-                    order.push(key);
-                    self.aggs
-                        .iter()
-                        .map(|a| AggState::new(a.distinct))
-                        .collect()
-                });
-                for (agg, state) in self.aggs.iter().zip(entry.iter_mut()) {
-                    let val = match &agg.arg {
-                        Some(expr) => Some(eval_expr(expr, &row, &self.params)?),
-                        None => None,
-                    };
-                    state.accumulate(agg.func, val)?;
-                }
-            }
-
-            // Global aggregate (no GROUP BY) emits one row even on empty input.
-            let mut out = Vec::new();
-            if order.is_empty() && self.group_by.is_empty() {
-                let mut row = Vec::with_capacity(self.aggs.len());
-                for agg in &self.aggs {
-                    row.push(AggState::new(agg.distinct).finalize(agg.func));
-                }
-                out.push(row);
-            } else {
-                for key in order {
-                    if let Some(states) = groups.remove(&key) {
-                        let mut row = Vec::with_capacity(key.len() + states.len());
-                        for kv in key {
-                            row.push(kv.0);
-                        }
-                        for (agg, state) in self.aggs.iter().zip(states) {
-                            row.push(state.finalize(agg.func));
-                        }
-                        out.push(row);
-                    }
-                }
-            }
-            self.output = Some(out);
-        }
-
-        let row = self.output.as_ref().and_then(|o| o.get(self.pos)).cloned();
-        if row.is_some() {
-            self.pos += 1;
-        }
-        Ok(row)
-    }
-}
-
 struct DistinctExec {
     input: Box<dyn Operator>,
-    seen: HashSet<Vec<KeyValue>>,
+    distinct: Option<Distinct>,
+    /// The rows that are only known to be new once all were read.
+    rest: Option<Sorted>,
     schema: Schema,
 }
 
@@ -815,23 +532,35 @@ impl Operator for DistinctExec {
     }
 
     fn next(&mut self, tx: &mut Transaction) -> Result<Option<Vec<Value>>> {
-        while let Some(row) = self.input.next(tx)? {
-            let key: Vec<KeyValue> = row.iter().cloned().map(KeyValue).collect();
-            if self.seen.insert(key) {
-                return Ok(Some(row));
+        let rest = if let Some(rest) = &mut self.rest {
+            rest
+        } else {
+            let mut distinct =
+                (self.distinct.take()).unwrap_or_else(|| Distinct::new(tx.workspace()));
+            while let Some(row) = self.input.next(tx)? {
+                if let Some(row) = distinct.add(row)? {
+                    self.distinct = Some(distinct);
+                    return Ok(Some(row));
+                }
             }
-        }
-        Ok(None)
+            self.rest.insert(distinct.finish()?)
+        };
+        let mut row = rest.next()?;
+        // Its number.
+        row.as_mut().map(Vec::pop);
+        Ok(row)
     }
 }
 
 struct SortExec {
     input: Box<dyn Operator>,
     order_by: Vec<BoundOrderBy>,
-    params: Vec<Value>,
+    /// How many rows are needed.
+    limit: Option<usize>,
+    params: Inputs,
     schema: Schema,
-    sorted: Option<Vec<Vec<Value>>>,
-    pos: usize,
+    /// Each row stands after the values that it is ordered by.
+    sorted: Option<Sorted>,
 }
 
 impl Operator for SortExec {
@@ -840,56 +569,51 @@ impl Operator for SortExec {
     }
 
     fn next(&mut self, tx: &mut Transaction) -> Result<Option<Vec<Value>>> {
-        if self.sorted.is_none() {
-            let mut items = Vec::new();
+        let sorted = if let Some(sorted) = &mut self.sorted {
+            sorted
+        } else {
+            let specs = self.order_by.clone();
+            let order = Box::new(move |a: &[Value], b: &[Value]| compare_order_keys(&specs, a, b));
+            let mut sorter = Sorter::new(tx.workspace(), order).with_limit(self.limit);
             while let Some(row) = self.input.next(tx)? {
-                let mut keys = Vec::with_capacity(self.order_by.len());
+                let mut keyed = Vec::with_capacity(self.order_by.len() + row.len());
                 for ob in &self.order_by {
-                    keys.push(eval_expr(&ob.expr, &row, &self.params)?);
+                    keyed.push(eval_with(&ob.expr, &row, &self.params, tx)?);
                 }
-                items.push((keys, row));
+                keyed.extend(row);
+                sorter.push(keyed)?;
             }
-            let specs = &self.order_by;
-            items.sort_by(|(ka, _), (kb, _)| {
-                for (i, ob) in specs.iter().enumerate() {
-                    let va = ka.get(i).unwrap_or(&Value::Null);
-                    let vb = kb.get(i).unwrap_or(&Value::Null);
-                    let ord = match (va.is_null(), vb.is_null()) {
-                        (true, true) => Ordering::Equal,
-                        (true, false) => {
-                            if ob.nulls_first {
-                                Ordering::Less
-                            } else {
-                                Ordering::Greater
-                            }
-                        }
-                        (false, true) => {
-                            if ob.nulls_first {
-                                Ordering::Greater
-                            } else {
-                                Ordering::Less
-                            }
-                        }
-                        (false, false) => {
-                            let c = KeyValue(va.clone()).cmp(&KeyValue(vb.clone()));
-                            if ob.asc { c } else { c.reverse() }
-                        }
-                    };
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-                Ordering::Equal
-            });
-            self.sorted = Some(items.into_iter().map(|(_, r)| r).collect());
-        }
-
-        let row = self.sorted.as_ref().and_then(|s| s.get(self.pos)).cloned();
-        if row.is_some() {
-            self.pos += 1;
+            self.sorted.insert(sorter.finish()?)
+        };
+        let mut row = sorted.next()?;
+        if let Some(row) = &mut row {
+            row.drain(..self.order_by.len());
         }
         Ok(row)
     }
+}
+
+/// Compares the values of the `ORDER BY` items `specs` for two rows.
+pub(super) fn compare_order_keys(specs: &[BoundOrderBy], ka: &[Value], kb: &[Value]) -> Ordering {
+    for (i, ob) in specs.iter().enumerate() {
+        let va = ka.get(i).unwrap_or(&Value::Null);
+        let vb = kb.get(i).unwrap_or(&Value::Null);
+        let ord = match (va.is_null(), vb.is_null()) {
+            (true, true) => Ordering::Equal,
+            (true, false) if ob.nulls_first => Ordering::Less,
+            (true, false) => Ordering::Greater,
+            (false, true) if ob.nulls_first => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                let c = compare(va, vb);
+                if ob.asc { c } else { c.reverse() }
+            }
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
 }
 
 struct LimitOffsetExec {
@@ -926,3 +650,132 @@ impl Operator for LimitOffsetExec {
     }
 }
 
+struct UnionExec {
+    inputs: Vec<Box<dyn Operator>>,
+    pos: usize,
+    schema: Schema,
+}
+
+impl Operator for UnionExec {
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    fn next(&mut self, tx: &mut Transaction) -> Result<Option<Vec<Value>>> {
+        while let Some(input) = self.inputs.get_mut(self.pos) {
+            if let Some(row) = input.next(tx)? {
+                return Ok(Some(row));
+            }
+            self.pos += 1;
+        }
+        Ok(None)
+    }
+}
+
+/// Runs each round only when its rows are asked for, so that a `LIMIT` also ends a recursion
+/// that never would by itself.
+struct RecursiveExec {
+    base: Box<dyn Operator>,
+    /// The rows of `base` so far, until there are no more.
+    first_round: Option<Rows>,
+    step: PhysicalPlan,
+    working: SharedRows,
+    params: Inputs,
+    is_distinct: bool,
+    /// Rows returned so far, if duplicates are to be left out.
+    seen: Option<SeenRows>,
+    round: Option<Arc<Rows>>,
+    /// The rows of the current round that were returned, unless that is all of them.
+    reader: Option<RowsReader>,
+    schema: Schema,
+}
+
+impl RecursiveExec {
+    fn is_new(&mut self, row: &[Value]) -> Result<bool> {
+        match &mut self.seen {
+            Some(seen) => seen.add(row),
+            None => Ok(true),
+        }
+    }
+
+    fn set_working(&self, rows: Option<Arc<Rows>>) {
+        *self.working.lock().unwrap_or_else(PoisonError::into_inner) = rows;
+    }
+}
+
+impl Operator for RecursiveExec {
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    fn next(&mut self, tx: &mut Transaction) -> Result<Option<Vec<Value>>> {
+        if self.round.is_none() {
+            let mut first = match self.first_round.take() {
+                Some(rows) => rows,
+                None => {
+                    self.seen = self.is_distinct.then(|| SeenRows::new(tx.workspace()));
+                    Rows::new(tx.workspace())
+                }
+            };
+            while let Some(row) = self.base.next(tx)? {
+                if self.is_new(&row)? {
+                    first.push(row.clone())?;
+                    self.first_round = Some(first);
+                    return Ok(Some(row));
+                }
+            }
+            first.finish()?;
+            self.round = Some(Arc::new(first));
+        }
+        while let Some(round) = &self.round {
+            if let Some(reader) = &mut self.reader {
+                if let Some(row) = reader.next(round)? {
+                    return Ok(Some(row.into_owned()));
+                }
+                self.reader = None;
+            }
+            if round.len() == 0 {
+                break;
+            }
+            // Runs to its end at once: another use of the same query may overwrite the rows.
+            self.set_working(Some(Arc::clone(round)));
+            let mut step = build_with(&self.step, &self.params);
+            let mut next = Rows::new(tx.workspace());
+            while let Some(row) = step.next(tx)? {
+                tx.check_cancelled()?;
+                if self.is_new(&row)? {
+                    next.push(row)?;
+                }
+            }
+            next.finish()?;
+            self.set_working(None);
+            self.round = Some(Arc::new(next));
+            self.reader = Some(RowsReader::default());
+        }
+        Ok(None)
+    }
+}
+
+struct WorkingScanExec {
+    working: SharedRows,
+    rows: Option<Arc<Rows>>,
+    reader: RowsReader,
+    schema: Schema,
+}
+
+impl Operator for WorkingScanExec {
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    fn next(&mut self, tx: &mut Transaction) -> Result<Option<Vec<Value>>> {
+        tx.check_cancelled()?;
+        if self.rows.is_none() {
+            (self.rows).clone_from(&self.working.lock().unwrap_or_else(PoisonError::into_inner));
+        }
+        let Some(rows) = &self.rows else {
+            return Ok(None);
+        };
+        Ok(self.reader.next(rows)?.map(Cow::into_owned))
+    }
+}

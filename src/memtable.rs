@@ -145,6 +145,11 @@ impl MemTable {
             .map(|(k, v)| (k.clone(), v.clone()))
     }
 
+    /// Returns all entries in sorted `InternalKey` order without copying them.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&InternalKey, Option<&[u8]>)> {
+        self.entries.iter().map(|(k, v)| (k, v.as_deref()))
+    }
+
     /// Approximate memory footprint in bytes.
     #[must_use]
     pub const fn approx_bytes(&self) -> usize {
